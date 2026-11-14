@@ -6,9 +6,10 @@
 //====================================================
 // ACCOUNT-WIDE SETTINGS PERSISTENCE
 //
-// Volume and Max Open Positions are RiskGuard settings, not
-// per-symbol settings.  They are stored by account and survive
-// chart/symbol changes and terminal restarts.  Per-chart LASTINPUT
+// Max Open Positions and Max Lot are account-wide.  The FIXED LOT is stored
+// per account AND per symbol (each symbol keeps its own lot, so changing it on
+// one symbol never changes another).  Everything survives chart/symbol
+// changes and terminal restarts.  Per-chart LASTINPUT
 // values let an intentional change in the MT4 Inputs dialog update
 // the shared value without allowing another chart with default Inputs
 // to overwrite it.
@@ -18,10 +19,35 @@ string RG_RuntimeAccountKey(string suffix)
    return("RG_ACCOUNT_SETTINGS_"+IntegerToString(AccountNumber())+"_"+suffix);
 }
 
+// Per-symbol fixed-lot key. GlobalVariable names are limited to 63 characters,
+// so a very long symbol name is cut to fit.
+string RG_RuntimeFixedLotKey()
+{
+   string base=RG_RuntimeAccountKey("FIXED_LOT_");
+   string sym=Symbol();
+   int room=63-StringLen(base);
+   if(room<1) room=1;
+   if(StringLen(sym)>room) sym=StringSubstr(sym,0,room);
+   return(base+sym);
+}
+
+// Starting lot for a symbol that has no lot of its own yet: the old
+// account-wide value (kept for upgrades), otherwise the Input default.
+double RG_RuntimeFixedLotSeed()
+{
+   string legacy=RG_RuntimeAccountKey("FIXED_LOT");
+   if(GlobalVariableCheck(legacy))
+   {
+      double v=GlobalVariableGet(legacy);
+      if(v>0.0) return(v);
+   }
+   return(FixedLot);
+}
+
 void RG_RuntimePersistFixedLot(double value)
 {
    if(value<=0.0) return;
-   GlobalVariableSet(RG_RuntimeAccountKey("FIXED_LOT"),value);
+   GlobalVariableSet(RG_RuntimeFixedLotKey(),value);
 }
 
 void RG_RuntimePersistMaxOpenPositions(int value)
@@ -86,9 +112,23 @@ bool g_RG_PreviewActive = false;
 
 double g_RG_PreviewEntry = 0.0;
 double g_RG_PreviewSL    = 0.0;
-double g_RG_PreviewTP    = 0.0;
+double g_RG_PreviewTP    = 0.0;   // TP1 = nearest take profit
+
+// Multi-TP Preview state.
+// TP1 is g_RG_PreviewTP (kept for backwards compatibility).
+// A price of 0.0 means "this level does not exist / was deleted".
+double g_RG_PreviewTP2   = 0.0;
+double g_RG_PreviewTP3   = 0.0;
+int    g_RG_PreviewTPClose[3];    // % of initial volume closed at TPn
+int    g_RG_PreviewTPAction[3];   // ENUM_RG_TP_SL_ACTION applied at TPn
+bool   g_RG_PreviewTPTrail[3];    // arm Trailing at TPn
+
+// Distance of each TP from Entry in broker POINTS (set by ApplyPreview).
+int    g_RG_TPPoints[3];
 
 bool g_RG_PreviewUsePips = false;
+
+void RG_RuntimeLoadTPDefaults();
 
 //====================================================
 // Preview persistence across chart timeframe changes
@@ -119,6 +159,17 @@ void RG_RuntimeSavePreviewSnapshot()
    GlobalVariableSet(p+"fixedlot",RG_RuntimeFixedLot());
    GlobalVariableSet(p+"slpoints",(double)RG_RuntimeStopLoss());
    GlobalVariableSet(p+"tppoints",(double)RG_RuntimeTakeProfit());
+
+   // Multi-TP state
+   GlobalVariableSet(p+"tp2",g_RG_PreviewTP2);
+   GlobalVariableSet(p+"tp3",g_RG_PreviewTP3);
+   for(int i=0;i<3;i++)
+   {
+      string n=IntegerToString(i+1);
+      GlobalVariableSet(p+"tpc"+n,(double)g_RG_PreviewTPClose[i]);
+      GlobalVariableSet(p+"tpa"+n,(double)g_RG_PreviewTPAction[i]);
+      GlobalVariableSet(p+"tpt"+n,g_RG_PreviewTPTrail[i]?1.0:0.0);
+   }
 }
 
 bool RG_RuntimeRestorePreviewSnapshot()
@@ -164,6 +215,18 @@ bool RG_RuntimeRestorePreviewSnapshot()
    g_RG_PreviewUsePips=(GlobalVariableCheck(p+"usepips") && GlobalVariableGet(p+"usepips")>0.5);
    g_RG_SettingsApplied=false;
 
+   // Multi-TP state (defaults first, then whatever was saved)
+   RG_RuntimeLoadTPDefaults();
+   g_RG_PreviewTP2=(GlobalVariableCheck(p+"tp2") ? GlobalVariableGet(p+"tp2") : 0.0);
+   g_RG_PreviewTP3=(GlobalVariableCheck(p+"tp3") ? GlobalVariableGet(p+"tp3") : 0.0);
+   for(int i=0;i<3;i++)
+   {
+      string n=IntegerToString(i+1);
+      if(GlobalVariableCheck(p+"tpc"+n)) g_RG_PreviewTPClose[i]=(int)MathRound(GlobalVariableGet(p+"tpc"+n));
+      if(GlobalVariableCheck(p+"tpa"+n)) g_RG_PreviewTPAction[i]=(int)MathRound(GlobalVariableGet(p+"tpa"+n));
+      if(GlobalVariableCheck(p+"tpt"+n)) g_RG_PreviewTPTrail[i]=(GlobalVariableGet(p+"tpt"+n)>0.5);
+   }
+
    return(true);
 }
 
@@ -184,6 +247,16 @@ void RG_RuntimeClearPreviewSnapshot()
    GlobalVariableDel(p+"fixedlot");
    GlobalVariableDel(p+"slpoints");
    GlobalVariableDel(p+"tppoints");
+
+   GlobalVariableDel(p+"tp2");
+   GlobalVariableDel(p+"tp3");
+   for(int i=0;i<3;i++)
+   {
+      string n=IntegerToString(i+1);
+      GlobalVariableDel(p+"tpc"+n);
+      GlobalVariableDel(p+"tpa"+n);
+      GlobalVariableDel(p+"tpt"+n);
+   }
 }
 
 //====================================================
@@ -228,7 +301,7 @@ void RG_RuntimeResetForInputs()
    g_RG_SettingsApplied=false;
    g_RG_LastAccountSyncMs=0;
 
-   string lotKey=RG_RuntimeAccountKey("FIXED_LOT");
+   string lotKey=RG_RuntimeFixedLotKey();
    string maxKey=RG_RuntimeAccountKey("MAX_OPEN_POSITIONS");
    string lastLotKey=RG_RuntimeAccountKey("LASTINPUT_LOT_"+IntegerToString((int)ChartID()));
    string lastMaxKey=RG_RuntimeAccountKey("LASTINPUT_MAX_"+IntegerToString((int)ChartID()));
@@ -242,9 +315,10 @@ void RG_RuntimeResetForInputs()
    {
       if(FixedLot>0.0) GlobalVariableSet(lotKey,FixedLot);
    }
-   else if(!GlobalVariableCheck(lotKey) && FixedLot>0.0)
+   else if(!GlobalVariableCheck(lotKey))
    {
-      GlobalVariableSet(lotKey,FixedLot);
+      double seedLot=RG_RuntimeFixedLotSeed();
+      if(seedLot>0.0) GlobalVariableSet(lotKey,seedLot);
    }
 
    // MaxOpenPositions uses the same intentional-input-change rule.
@@ -274,7 +348,7 @@ void RG_RuntimeResetForInputs()
    GlobalVariableSet(lastMaxLotKey,MaxLot);
 
    if(GlobalVariableCheck(lotKey)) g_RG_FixedLot=GlobalVariableGet(lotKey);
-   else g_RG_FixedLot=FixedLot;
+   else g_RG_FixedLot=RG_RuntimeFixedLotSeed();
 
    if(GlobalVariableCheck(maxKey)) g_RG_MaxOpenPositions=(int)MathRound(GlobalVariableGet(maxKey));
    else g_RG_MaxOpenPositions=MaxOpenPositions;
@@ -303,7 +377,7 @@ void RG_RuntimeSyncAccountInputs()
       return;
    g_RG_LastAccountSyncMs=now;
 
-   string lotKey=RG_RuntimeAccountKey("FIXED_LOT");
+   string lotKey=RG_RuntimeFixedLotKey();
    string maxKey=RG_RuntimeAccountKey("MAX_OPEN_POSITIONS");
    string lastLotKey=RG_RuntimeAccountKey("LASTINPUT_LOT_"+IntegerToString((int)ChartID()));
    string lastMaxKey=RG_RuntimeAccountKey("LASTINPUT_MAX_"+IntegerToString((int)ChartID()));
@@ -356,10 +430,14 @@ void RG_RuntimeSyncAccountInputs()
    // Consume the single account-wide source of truth.
    if(GlobalVariableCheck(lotKey))
       g_RG_FixedLot=GlobalVariableGet(lotKey);
-   else if(FixedLot>0.0)
+   else
    {
-      g_RG_FixedLot=FixedLot;
-      GlobalVariableSet(lotKey,FixedLot);
+      double seedLot=RG_RuntimeFixedLotSeed();
+      if(seedLot>0.0)
+      {
+         g_RG_FixedLot=seedLot;
+         GlobalVariableSet(lotKey,seedLot);
+      }
    }
 
    if(GlobalVariableCheck(maxKey))
@@ -423,10 +501,10 @@ void RG_RuntimeInit()
    if(g_RG_RuntimeReady)
       return;
 
-   if(GlobalVariableCheck(RG_RuntimeAccountKey("FIXED_LOT")))
-      g_RG_FixedLot=GlobalVariableGet(RG_RuntimeAccountKey("FIXED_LOT"));
+   if(GlobalVariableCheck(RG_RuntimeFixedLotKey()))
+      g_RG_FixedLot=GlobalVariableGet(RG_RuntimeFixedLotKey());
    else
-      g_RG_FixedLot=FixedLot;
+      g_RG_FixedLot=RG_RuntimeFixedLotSeed();
 
    if(GlobalVariableCheck(RG_RuntimeAccountKey("MAX_OPEN_POSITIONS")))
       g_RG_MaxOpenPositions=(int)MathRound(GlobalVariableGet(RG_RuntimeAccountKey("MAX_OPEN_POSITIONS")));
@@ -465,6 +543,9 @@ void RG_RuntimeInit()
    g_RG_PreviewEntry = 0.0;
    g_RG_PreviewSL    = 0.0;
    g_RG_PreviewTP    = 0.0;
+   g_RG_PreviewTP2   = 0.0;
+   g_RG_PreviewTP3   = 0.0;
+   RG_RuntimeLoadTPDefaults();
 
    g_RG_PreviewUsePips = false;
 }
@@ -685,7 +766,228 @@ double RG_RuntimePreviewSL()
 
 double RG_RuntimePreviewTP()
 {
+   // TP1 = nearest take profit.
    return(g_RG_PreviewTP);
+}
+
+//====================================================
+// Multi-TP Preview accessors (n = 1..3, TP1 nearest)
+//====================================================
+
+int RG_RuntimeDefaultTPClose(int n)
+{
+   int v=0;
+   if(n==1) v=TP1_ClosePercent;
+   else if(n==2) v=TP2_ClosePercent;
+   else if(n==3) v=TP3_ClosePercent;
+   if(v<0) v=0;
+   if(v>100) v=100;
+   return(v);
+}
+
+int RG_RuntimeDefaultTPAction(int n)
+{
+   if(n==1) return((int)TP1_SLAction);
+   if(n==2) return((int)TP2_SLAction);
+   if(n==3) return((int)TP3_SLAction);
+   return((int)RG_TPSL_NONE);
+}
+
+bool RG_RuntimeDefaultTPTrail(int n)
+{
+   if(n==1) return(TP1_ArmTrailing);
+   if(n==2) return(TP2_ArmTrailing);
+   if(n==3) return(TP3_ArmTrailing);
+   return(false);
+}
+
+// Load per-level management defaults from the EA Inputs.
+void RG_RuntimeLoadTPDefaults()
+{
+   for(int i=0;i<3;i++)
+   {
+      g_RG_PreviewTPClose[i]=RG_RuntimeDefaultTPClose(i+1);
+      g_RG_PreviewTPAction[i]=RG_RuntimeDefaultTPAction(i+1);
+      g_RG_PreviewTPTrail[i]=RG_RuntimeDefaultTPTrail(i+1);
+   }
+}
+
+double RG_RuntimePreviewTPn(int n)
+{
+   if(n==1) return(g_RG_PreviewTP);
+   if(n==2) return(g_RG_PreviewTP2);
+   if(n==3) return(g_RG_PreviewTP3);
+   return(0.0);
+}
+
+void RG_RuntimeSetPreviewTPn(int n,double price)
+{
+   if(price<0.0)
+      price=0.0;
+
+   if(n==1) g_RG_PreviewTP=price;
+   else if(n==2) g_RG_PreviewTP2=price;
+   else if(n==3) g_RG_PreviewTP3=price;
+}
+
+int RG_RuntimePreviewTPClose(int n)
+{
+   if(n<1 || n>3) return(0);
+   return(g_RG_PreviewTPClose[n-1]);
+}
+
+void RG_RuntimeSetPreviewTPClose(int n,int pct)
+{
+   if(n<1 || n>3) return;
+   if(pct<0) pct=0;
+   if(pct>100) pct=100;
+   g_RG_PreviewTPClose[n-1]=pct;
+}
+
+int RG_RuntimePreviewTPAction(int n)
+{
+   if(n<1 || n>3) return((int)RG_TPSL_NONE);
+   return(g_RG_PreviewTPAction[n-1]);
+}
+
+void RG_RuntimeSetPreviewTPAction(int n,int action)
+{
+   if(n<1 || n>3) return;
+   if(action<0 || action>3) action=0;
+   g_RG_PreviewTPAction[n-1]=action;
+}
+
+bool RG_RuntimePreviewTPTrail(int n)
+{
+   if(n<1 || n>3) return(false);
+   return(g_RG_PreviewTPTrail[n-1]);
+}
+
+void RG_RuntimeSetPreviewTPTrail(int n,bool value)
+{
+   if(n<1 || n>3) return;
+   g_RG_PreviewTPTrail[n-1]=value;
+}
+
+int RG_RuntimePreviewTPCount()
+{
+   int count=0;
+   for(int i=1;i<=3;i++)
+      if(RG_RuntimePreviewTPn(i)>0.0)
+         count++;
+   return(count);
+}
+
+// Farthest existing TP (the "final" target). 0 when no TP exists.
+double RG_RuntimeFarthestPreviewTP()
+{
+   for(int i=3;i>=1;i--)
+   {
+      double p=RG_RuntimePreviewTPn(i);
+      if(p>0.0)
+         return(p);
+   }
+   return(0.0);
+}
+
+// Direction-aware geometry check for a set of up to three TP prices.
+//   BUY : Entry < TP1 < TP2 < TP3
+//   SELL: Entry > TP1 > TP2 > TP3
+// A price of 0 means "level not present" and is skipped.
+bool RG_RuntimeTPSetValid(
+   int direction,
+   double entry,
+   double tp1,
+   double tp2,
+   double tp3)
+{
+   double p[3];
+   p[0]=tp1;
+   p[1]=tp2;
+   p[2]=tp3;
+
+   double prev=entry;
+
+   for(int i=0;i<3;i++)
+   {
+      if(p[i]<=0.0)
+         continue;
+
+      if(direction==OP_BUY && p[i]<=prev)
+         return(false);
+
+      if(direction==OP_SELL && p[i]>=prev)
+         return(false);
+
+      prev=p[i];
+   }
+
+   return(true);
+}
+
+bool RG_RuntimePreviewTPsValid(int direction,double entry)
+{
+   return(
+      RG_RuntimeTPSetValid(
+         direction,
+         entry,
+         g_RG_PreviewTP,
+         g_RG_PreviewTP2,
+         g_RG_PreviewTP3
+      )
+   );
+}
+
+// Remove gaps so that TP1 is always the nearest existing level and TP3 the
+// farthest. Each level carries its own management settings with it.
+void RG_RuntimePreviewCompactTPs()
+{
+   double pr[3];
+   int    cl[3];
+   int    ac[3];
+   bool   tr[3];
+
+   int k=0;
+
+   for(int i=1;i<=3;i++)
+   {
+      double price=RG_RuntimePreviewTPn(i);
+
+      if(price<=0.0)
+         continue;
+
+      pr[k]=price;
+      cl[k]=g_RG_PreviewTPClose[i-1];
+      ac[k]=g_RG_PreviewTPAction[i-1];
+      tr[k]=g_RG_PreviewTPTrail[i-1];
+      k++;
+   }
+
+   for(int j=k;j<3;j++)
+   {
+      pr[j]=0.0;
+      cl[j]=RG_RuntimeDefaultTPClose(j+1);
+      ac[j]=RG_RuntimeDefaultTPAction(j+1);
+      tr[j]=RG_RuntimeDefaultTPTrail(j+1);
+   }
+
+   g_RG_PreviewTP=pr[0];
+   g_RG_PreviewTP2=pr[1];
+   g_RG_PreviewTP3=pr[2];
+
+   for(int m=0;m<3;m++)
+   {
+      g_RG_PreviewTPClose[m]=cl[m];
+      g_RG_PreviewTPAction[m]=ac[m];
+      g_RG_PreviewTPTrail[m]=tr[m];
+   }
+}
+
+// Runtime TP distance (broker POINTS) of level n, set by ApplyPreview.
+int RG_RuntimeTPPoints(int n)
+{
+   if(n<1 || n>3) return(0);
+   return(g_RG_TPPoints[n-1]);
 }
 
 //====================================================
@@ -718,6 +1020,9 @@ void RG_RuntimeClearPreview()
    g_RG_PreviewEntry=0.0;
    g_RG_PreviewSL=0.0;
    g_RG_PreviewTP=0.0;
+   g_RG_PreviewTP2=0.0;
+   g_RG_PreviewTP3=0.0;
+   RG_RuntimeLoadTPDefaults();
 
    g_RG_SettingsApplied=false;
 }
@@ -771,20 +1076,23 @@ bool RG_RuntimeApplyPreview(
       sl=0.0;
    }
 
+   // Multi-TP:
+   // TP levels are optional (the trader may delete any of them), but every
+   // level that exists must be beyond Entry and correctly ordered.
+   // 'tp' is TP1; TP2 / TP3 come from the Runtime preview state.
+   double tp2=g_RG_PreviewTP2;
+   double tp3=g_RG_PreviewTP3;
+
    if(UseTakeProfit)
    {
-      if(tp<=0)
-         return(false);
-
-      if(direction==OP_BUY && tp<=entry)
-         return(false);
-
-      if(direction==OP_SELL && tp>=entry)
+      if(!RG_RuntimeTPSetValid(direction,entry,tp,tp2,tp3))
          return(false);
    }
    else
    {
       tp=0.0;
+      tp2=0.0;
+      tp3=0.0;
    }
 
    double point=MarketInfo(Symbol(),MODE_POINT);
@@ -798,14 +1106,32 @@ bool RG_RuntimeApplyPreview(
    if(UseStopLoss)
       slPoints=(int)MathRound(MathAbs(entry-sl)/point);
 
-   if(UseTakeProfit)
-      tpPoints=(int)MathRound(MathAbs(tp-entry)/point);
-
    if(UseStopLoss && slPoints<=0)
       return(false);
 
-   if(UseTakeProfit && tpPoints<=0)
-      return(false);
+   double tpPrices[3];
+   tpPrices[0]=tp;
+   tpPrices[1]=tp2;
+   tpPrices[2]=tp3;
+
+   for(int ti=0;ti<3;ti++)
+   {
+      g_RG_TPPoints[ti]=0;
+
+      if(tpPrices[ti]<=0.0)
+         continue;
+
+      int pts=(int)MathRound(MathAbs(tpPrices[ti]-entry)/point);
+
+      if(pts<=0)
+         return(false);
+
+      g_RG_TPPoints[ti]=pts;
+
+      // Legacy single value = farthest level (the broker TP).
+      if(pts>tpPoints)
+         tpPoints=pts;
+   }
 
    g_RG_FixedLot=lot;
    g_RG_StopLoss=slPoints;
@@ -814,6 +1140,8 @@ bool RG_RuntimeApplyPreview(
    g_RG_PreviewEntry=entry;
    g_RG_PreviewSL=sl;
    g_RG_PreviewTP=tp;
+   g_RG_PreviewTP2=tp2;
+   g_RG_PreviewTP3=tp3;
 
    g_RG_SettingsApplied=true;
 

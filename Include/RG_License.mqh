@@ -276,12 +276,17 @@ void RG_LicenseApplyStatus()
       // Main title: left aligned, larger font, first line.
       ObjectSetInteger(0,titleLabel,OBJPROP_CORNER,corner);
       ObjectSetInteger(0,titleLabel,OBJPROP_ANCHOR,ANCHOR_LEFT_UPPER);
-      ObjectSetInteger(0,titleLabel,OBJPROP_XDISTANCE,x+RG_GUI_S(12));
+      // Leave room for the HAMI logo bitmap at the left of the header.
+      long titleX=x+RG_GUI_S(12);
+      if(ObjectFind(0,RG_GUI_HEADER_LOGO)>=0)
+         titleX=ObjectGetInteger(0,RG_GUI_HEADER_LOGO,OBJPROP_XDISTANCE)
+                +RG_GUI_HeaderLogoSize()+RG_GUI_S(8);
+      ObjectSetInteger(0,titleLabel,OBJPROP_XDISTANCE,titleX);
       ObjectSetInteger(0,titleLabel,OBJPROP_YDISTANCE,y+RG_GUI_S(5));
       ObjectSetInteger(0,titleLabel,OBJPROP_FONTSIZE,RG_GUI_FS(15));
       ObjectSetString(0,titleLabel,OBJPROP_FONT,RG_GUI_FONT);
       ObjectSetString(0,titleLabel,OBJPROP_TEXT,
-                      g_RG_GUI_PanelExpanded ? "RiskGuard MT4   [ - ]" : "RiskGuard MT4   [ + ]");
+                      g_RG_GUI_PanelExpanded ? "HAMI   [ - ]" : "HAMI   [ + ]");
       ObjectSetInteger(0,titleLabel,OBJPROP_COLOR,RG_GUI_TEXT);
       ObjectSetInteger(0,titleLabel,OBJPROP_SELECTABLE,false);
       ObjectSetInteger(0,titleLabel,OBJPROP_SELECTED,false);
@@ -297,12 +302,30 @@ void RG_LicenseApplyStatus()
       ObjectSetInteger(0,licenseLabel,OBJPROP_FONTSIZE,RG_GUI_FS(8));
       ObjectSetString(0,licenseLabel,OBJPROP_FONT,RG_GUI_FONT);
       ObjectSetString(0,licenseLabel,OBJPROP_TEXT,valid ? "LICENSE: ACTIVE" : "LICENSE: LOCKED");
-      ObjectSetInteger(0,licenseLabel,OBJPROP_COLOR,valid ? RG_GUI_TEXT : RG_GUI_RED);
+      ObjectSetInteger(0,licenseLabel,OBJPROP_COLOR,valid ? RG_GUI_GREEN : RG_GUI_RED);
       ObjectSetInteger(0,licenseLabel,OBJPROP_SELECTABLE,false);
       ObjectSetInteger(0,licenseLabel,OBJPROP_SELECTED,false);
       ObjectSetInteger(0,licenseLabel,OBJPROP_HIDDEN,true);
       ObjectSetInteger(0,licenseLabel,OBJPROP_BACK,false);
       ObjectSetInteger(0,licenseLabel,OBJPROP_ZORDER,0);
+
+      // HAMI slogan: small, muted line under the title (aligned with it).
+      string sloganLabel="RG_LICENSE_HEADER_SLOGAN";
+      if(ObjectFind(0,sloganLabel)<0)
+         ObjectCreate(0,sloganLabel,OBJ_LABEL,0,0,0);
+      ObjectSetInteger(0,sloganLabel,OBJPROP_CORNER,corner);
+      ObjectSetInteger(0,sloganLabel,OBJPROP_ANCHOR,ANCHOR_LEFT_UPPER);
+      ObjectSetInteger(0,sloganLabel,OBJPROP_XDISTANCE,titleX+RG_GUI_S(2));
+      ObjectSetInteger(0,sloganLabel,OBJPROP_YDISTANCE,y+RG_GUI_S(30));
+      ObjectSetInteger(0,sloganLabel,OBJPROP_FONTSIZE,RG_GUI_FS(8));
+      ObjectSetString(0,sloganLabel,OBJPROP_FONT,RG_GUI_FONT);
+      ObjectSetString(0,sloganLabel,OBJPROP_TEXT,"Use HAMI. Trade Smarter");
+      ObjectSetInteger(0,sloganLabel,OBJPROP_COLOR,RG_GUI_MUTED);
+      ObjectSetInteger(0,sloganLabel,OBJPROP_SELECTABLE,false);
+      ObjectSetInteger(0,sloganLabel,OBJPROP_SELECTED,false);
+      ObjectSetInteger(0,sloganLabel,OBJPROP_HIDDEN,true);
+      ObjectSetInteger(0,sloganLabel,OBJPROP_BACK,false);
+      ObjectSetInteger(0,sloganLabel,OBJPROP_ZORDER,0);
    }
 
    ChartRedraw();

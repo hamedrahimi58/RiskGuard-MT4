@@ -65,6 +65,56 @@ bool RG_ClosePosition(int ticket)
 
 
 //----------------------------------------------------
+// Cancel Pending Order
+//
+// Deletes a pending order (BUY/SELL LIMIT or STOP) by ticket. It refuses
+// anything that is not pending, so a live position can never be touched.
+//----------------------------------------------------
+
+bool RG_CancelPendingOrder(int ticket)
+{
+   if(ticket <= 0)
+      return(false);
+
+   if(!OrderSelect(ticket,SELECT_BY_TICKET))
+   {
+      Print(
+         "CancelPending : OrderSelect Failed. Ticket = ",
+         ticket);
+
+      return(false);
+   }
+
+   int type = OrderType();
+
+   if(type!=OP_BUYLIMIT  &&
+      type!=OP_SELLLIMIT &&
+      type!=OP_BUYSTOP   &&
+      type!=OP_SELLSTOP)
+      return(false);
+
+   ResetLastError();
+
+   if(!OrderDelete(ticket,clrNONE))
+   {
+      Print(
+         "CancelPending Error : ",
+         GetLastError(),
+         " Ticket = ",
+         ticket);
+
+      return(false);
+   }
+
+   Print(
+      "Pending order cancelled. Ticket : ",
+      ticket);
+
+   return(true);
+}
+
+
+//----------------------------------------------------
 // Close Partial Position
 //----------------------------------------------------
 

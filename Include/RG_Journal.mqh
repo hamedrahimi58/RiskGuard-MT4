@@ -14,6 +14,8 @@
 #define RG_JOURNAL_GV_PREFIX "RG_JOURNAL_"
 
 #define RG_JOURNAL_MAX_ITEMS 100
+
+#include <Trade/RG_SplitCore.mqh>
 #define RG_JOURNAL_SETTINGS_FILE "RiskGuard\\Journal\\JournalSettings.csv"
 
 // Open the generated Excel-compatible report with the Windows default app.
@@ -94,6 +96,7 @@ struct RG_JournalHistoryCacheItem
    datetime groupCloseTime;
    int groupFragments;
    int canonicalTicket;
+   int splitGid;          // "RG G<id> T<n>": orders opened by ONE SET (parts of one trade)
 };
 RG_JournalHistoryCacheItem g_RG_JournalHistoryCache[];
 int g_RG_JournalHistoryHash[65536];
@@ -135,6 +138,12 @@ bool RG_JournalHistoryItemsMatch(int a,int b)
 {
    if(a<0 || b<0 || a>=ArraySize(g_RG_JournalHistoryCache) || b>=ArraySize(g_RG_JournalHistoryCache)) return(false);
    if(a==b) return(true);
+
+   // The orders of one SET (TP1 / TP2 / TP3 parts) are ONE trade.
+   if(g_RG_JournalHistoryCache[a].splitGid>0 || g_RG_JournalHistoryCache[b].splitGid>0)
+      return(g_RG_JournalHistoryCache[a].splitGid==g_RG_JournalHistoryCache[b].splitGid &&
+             g_RG_JournalHistoryCache[a].symbol==g_RG_JournalHistoryCache[b].symbol);
+
    if(g_RG_JournalHistoryCache[a].symbol!=g_RG_JournalHistoryCache[b].symbol ||
       g_RG_JournalHistoryCache[a].type!=g_RG_JournalHistoryCache[b].type ||
       g_RG_JournalHistoryCache[a].magic!=g_RG_JournalHistoryCache[b].magic ||
@@ -170,6 +179,7 @@ bool RG_JournalEnsureHistoryCache()
       g_RG_JournalHistoryCache[i].groupCloseTime=0;
       g_RG_JournalHistoryCache[i].groupFragments=0;
       g_RG_JournalHistoryCache[i].canonicalTicket=0;
+      g_RG_JournalHistoryCache[i].splitGid=0;
       if(!OrderSelect(i,SELECT_BY_POS,MODE_HISTORY)) continue;
       g_RG_JournalHistoryCache[i].ticket=OrderTicket();
       g_RG_JournalHistoryCache[i].symbol=OrderSymbol();
@@ -177,6 +187,11 @@ bool RG_JournalEnsureHistoryCache()
       g_RG_JournalHistoryCache[i].magic=OrderMagicNumber();
       g_RG_JournalHistoryCache[i].openTime=OrderOpenTime();
       g_RG_JournalHistoryCache[i].openPrice=OrderOpenPrice();
+      {
+         int splitG=0; int splitL=0;
+         if(RG_SplitParse(OrderComment(),splitG,splitL))
+            g_RG_JournalHistoryCache[i].splitGid=splitG;
+      }
       g_RG_JournalHistoryCache[i].closeTime=OrderCloseTime();
       g_RG_JournalHistoryCache[i].lots=OrderLots();
       g_RG_JournalHistoryCache[i].net=OrderProfit()+OrderSwap()+OrderCommission();
@@ -1105,6 +1120,20 @@ bool RG_JournalAggregateTrade(int ticket,double &closedLots,double &net,datetime
    return(fragments>0);
 }
 
+// A trade opened as TP1 / TP2 / TP3 parts of one SET: parts = number of
+// orders. Their lots are ENTRIES, not partial exits.
+bool RG_JournalSplitParts(int ticket,int &parts)
+{
+   parts=0;
+   if(!RG_JournalEnsureHistoryCache()) return(false);
+   int idx=RG_JournalHistoryFind(ticket);
+   if(idx<0) return(false);
+   int root=g_RG_JournalHistoryCache[idx].groupRoot;
+   if(g_RG_JournalHistoryCache[root].splitGid<=0) return(false);
+   parts=g_RG_JournalHistoryCache[root].groupFragments;
+   return(parts>1);
+}
+
 // Resolve metadata across every history fragment of one logical trade.
 // MT4 brokers may assign a different ticket to a partial-close fragment,
 // while the Pattern/Trigger and original volume remain attached to the entry ticket.
@@ -1198,6 +1227,7 @@ struct RG_JournalRecord
    double lots;
    double net;
    string partialExit;
+   string partialEntry;   // parts of one SET (TP1 / TP2 / TP3 orders)
    string slMove;
    string description;
 };
@@ -1238,7 +1268,11 @@ int RG_JournalLoadClosedRecords(RG_JournalRecord &rows[],datetime fromDate,datet
       RG_JournalReadLogicalTradeState(ticket,so,sl0,sol,sl1,sp,ss);
       double lotStep=MarketInfo(OrderSymbol(),MODE_LOTSTEP);
       if(lotStep<=0.0) lotStep=0.01;
-      rows[n].partialExit=((sp!="" || aggregateFragments>1) ? RG_JournalCheckMark() : "");
+      int splitParts=0;
+      bool isSplit=RG_JournalSplitParts(ticket,splitParts);
+      // Parts of one SET are partial ENTRIES; only a real partial close is a partial exit.
+      rows[n].partialExit=((sp!="" || (aggregateFragments>1 && !isSplit)) ? RG_JournalCheckMark() : "");
+      rows[n].partialEntry=(isSplit ? IntegerToString(splitParts) : "");
       rows[n].slMove=(ss!="" ? RG_JournalCheckMark() : "");
       rows[n].description=RG_JournalGetDescription(ticket);
    }
@@ -1285,6 +1319,7 @@ struct RG_JournalStatsItem
    string pattern;
    string trigger;
    string tf;
+   int splitGid;
 };
 
 void RG_JournalRefreshAccountStats(bool force=false)
@@ -1314,6 +1349,10 @@ void RG_JournalRefreshAccountStats(bool force=false)
       items[used].closeTime=OrderCloseTime();
       items[used].lots=OrderLots();
       items[used].net=OrderProfit()+OrderSwap()+OrderCommission();
+      {
+         int sg=0; int sl2=0;
+         items[used].splitGid=(RG_SplitParse(OrderComment(),sg,sl2) ? sg : 0);
+      }
       string metaPath=RG_JOURNAL_FOLDER+"\\Meta_"+IntegerToString(ticket)+".csv";
       items[used].metaFile=FileIsExist(metaPath);
       items[used].pattern=""; items[used].trigger=""; items[used].tf="";
@@ -1354,6 +1393,17 @@ void RG_JournalRefreshAccountStats(bool force=false)
       for(int b=0;b<used;b++)
       {
          if(a==b) continue;
+         if(items[a].splitGid>0 || items[b].splitGid>0)
+         {
+            // Parts of one SET are one trade: the earliest closed part leads.
+            if(items[a].splitGid!=items[b].splitGid || items[a].symbol!=items[b].symbol) continue;
+
+            if(items[b].closeTime<items[a].closeTime ||
+               (items[b].closeTime==items[a].closeTime && items[b].ticket<items[a].ticket))
+            { isFirst=false; break; }
+
+            continue;
+         }
          if(items[a].metaFile && items[b].metaFile) continue;
          if(items[b].symbol!=items[a].symbol || items[b].type!=items[a].type ||
             items[b].magic!=items[a].magic || items[b].openTime!=items[a].openTime ||
@@ -1375,6 +1425,14 @@ void RG_JournalRefreshAccountStats(bool force=false)
       int groupedCount=0;
       for(int c=0;c<used;c++)
       {
+         if(items[a].splitGid>0 || items[c].splitGid>0)
+         {
+            if(items[a].splitGid!=items[c].splitGid || items[a].symbol!=items[c].symbol) continue;
+
+            tradePL+=items[c].net;
+            groupedCount++;
+            continue;
+         }
          if(c!=a && items[a].metaFile && items[c].metaFile) continue;
          if(items[c].symbol!=items[a].symbol || items[c].type!=items[a].type ||
             items[c].magic!=items[a].magic || items[c].openTime!=items[a].openTime ||
@@ -1497,6 +1555,76 @@ void RG_JournalCalculatePAF(datetime fromDate,datetime toDate,double &P,double &
 }
 
 
+
+// MAX RISK cap of the Kelly suggestion. Editable in the JOURNAL tab; the value
+// is stored per account (Global Variable). The EA input is only the default.
+string RG_JournalKellyCapKey()
+{
+   return("RG_KELLYCAP_"+IntegerToString(AccountNumber()));
+}
+
+double RG_JournalKellyCap()
+{
+   double v=JournalKellyMaxRiskPercent;
+   string k=RG_JournalKellyCapKey();
+
+   if(GlobalVariableCheck(k))
+      v=GlobalVariableGet(k);
+
+   if(v<0.1) v=0.1;
+   if(v>5.0) v=5.0;
+
+   return(v);
+}
+
+void RG_JournalKellySetCap(double v)
+{
+   if(v<0.1) v=0.1;
+   if(v>5.0) v=5.0;
+
+   GlobalVariableSet(RG_JournalKellyCapKey(),v);
+}
+
+// Practical risk suggested by Kelly: a fraction of f, capped, and only once
+// there are enough closed trades. Returns -1 when there is not enough data.
+double RG_JournalSafeRiskPercent(double f,int trades)
+{
+   if(trades<JournalKellyMinTrades)
+      return(-1.0);
+
+   double r=f*100.0*JournalKellyFraction;
+
+   if(r>RG_JournalKellyCap())
+      r=RG_JournalKellyCap();
+
+   if(r<0.0)
+      r=0.0;
+
+   return(r);
+}
+
+// Short text shown next to f in the Journal summary.
+// The MAX RISK cap is ALWAYS shown (it is the limit the trader set); the
+// practical SAFE value appears once there are enough closed trades.
+string RG_JournalSafeRiskText(double f,int trades)
+{
+   string cap="MAX RISK: "+DoubleToString(RG_JournalKellyCap(),2)+"%";
+   double r=RG_JournalSafeRiskPercent(f,trades);
+
+   if(r<0.0)
+      return(cap+"   SAFE: "+IntegerToString(trades)+"/"+IntegerToString(JournalKellyMinTrades)+" trades");
+
+   return(cap+"   SAFE: "+DoubleToString(r,2)+"%");
+}
+
+// Explanation (tooltip of the summary).
+string RG_JournalSafeRiskTip(double f,int trades)
+{
+   return("Kelly f = "+DoubleToString(f*100.0,2)+"%.   MAX RISK = the cap ("+
+          DoubleToString(RG_JournalKellyCap(),2)+"%) that no suggestion may exceed.   SAFE = min( f x "+
+          DoubleToString(JournalKellyFraction,2)+" , MAX RISK ), shown after "+
+          IntegerToString(JournalKellyMinTrades)+" closed trades.   Edit MAX RISK in the JOURNAL tab (0.1 - 5%); the other Kelly values are EA inputs.");
+}
 
 //====================================================
 // JOURNAL REPORTING
@@ -1664,9 +1792,9 @@ bool RG_JournalExportRaw(datetime fromDate,datetime toDate,string &outFile)
    FileWriteString(out,"<tr><td>P</td><td>"+DoubleToString(P*100.0,2)+"%</td><td colspan=\"3\">Winning Trades / Total Trades</td></tr>");
    FileWriteString(out,"<tr><td>f</td><td>"+DoubleToString(f*100.0,2)+"%</td><td colspan=\"3\">(((A+1) &times; P) &minus; 1) / A</td></tr></table><br>");
 
-   string headers[17]={"Trade #","Date","Symbol","Time","Trade Type","Trade Timeframe","Pattern","Conditions","Trigger","Risk/Reward","Volume","Partial Exit","Take Profit","Stop Loss","Stop Loss Move","Result","Description"};
+   string headers[18]={"Trade #","Date","Symbol","Time","Trade Type","Trade Timeframe","Pattern","Conditions","Trigger","Risk/Reward","Volume","Partial Entry","Partial Exit","Take Profit","Stop Loss","Stop Loss Move","Result","Description"};
    FileWriteString(out,"<table><tr>");
-   for(int hi=0;hi<17;hi++) FileWriteString(out,"<th>"+RG_JournalHtmlEscape(headers[hi])+"</th>");
+   for(int hi=0;hi<18;hi++) FileWriteString(out,"<th>"+RG_JournalHtmlEscape(headers[hi])+"</th>");
    FileWriteString(out,"</tr>");
 
    for(int i=OrdersHistoryTotal()-1;i>=0;i--)
@@ -1695,27 +1823,32 @@ bool RG_JournalExportRaw(datetime fromDate,datetime toDate,string &outFile)
       string date=TimeToString(ct,TIME_DATE);
       string tm=TimeToString(ct,TIME_SECONDS);
       string result=DoubleToString(aggregateNet,2);
-      string row[17];
+      string row[18];
       row[0]=IntegerToString(ticket); row[1]=date; row[2]=tradeSymbol; row[3]=tm; row[4]=RG_JournalTypeName(tradeType);
-      row[5]=(tf!="" ? tf : "NONE"); row[6]=(pattern!="" ? pattern : "NONE"); row[7]=RG_JournalConditionMark(conditions); row[8]=(trigger!="" ? trigger : "NONE"); row[9]=rr; row[10]=volume; row[11]="";
-      row[12]=DoubleToString(tradeTP,tradeDigits); row[13]=DoubleToString(tradeSL,tradeDigits);
+      row[5]=(tf!="" ? tf : "NONE"); row[6]=(pattern!="" ? pattern : "NONE"); row[7]=RG_JournalConditionMark(conditions); row[8]=(trigger!="" ? trigger : "NONE"); row[9]=rr; row[10]=volume; row[11]=""; row[12]="";
+      row[13]=DoubleToString(tradeTP,tradeDigits); row[14]=DoubleToString(tradeSL,tradeDigits);
       string stateOriginalLots,stateLastLots,stateOriginalSL,stateLastSL,statePartial,stateSLMoves;
       RG_JournalReadLogicalTradeState(ticket,stateOriginalLots,stateLastLots,stateOriginalSL,stateLastSL,statePartial,stateSLMoves);
       double entryLotsForPartial=(metaLots!="" ? StrToDouble(metaLots) : OrderLots());
       double lotStepForPartial=MarketInfo(OrderSymbol(),MODE_LOTSTEP);
       if(lotStepForPartial<=0.0) lotStepForPartial=0.01;
-      bool partialDetected=(statePartial!="" || aggregateFragments>1 || entryLotsForPartial>aggregateLots+0.5*lotStepForPartial);
-      row[11]=(partialDetected ? RG_JournalCheckMark() : "");
-      row[14]=(stateSLMoves!="" ? RG_JournalCheckMark() : "");
-      row[15]=result; row[16]=RG_JournalGetDescription(ticket);
+      // Parts of one SET are a partial ENTRY (shown with the number of parts);
+      // only a real partial close is a partial exit.
+      int splitParts=0;
+      bool isSplit=RG_JournalSplitParts(ticket,splitParts);
+      bool partialDetected=(statePartial!="" || (aggregateFragments>1 && !isSplit) || (!isSplit && entryLotsForPartial>aggregateLots+0.5*lotStepForPartial));
+      row[11]=(isSplit ? IntegerToString(splitParts)+" parts" : "");
+      row[12]=(partialDetected ? RG_JournalCheckMark() : "");
+      row[15]=(stateSLMoves!="" ? RG_JournalCheckMark() : "");
+      row[16]=result; row[17]=RG_JournalGetDescription(ticket);
       FileWriteString(out,"<tr>");
-      for(int ci=0;ci<17;ci++)
+      for(int ci=0;ci<18;ci++)
       {
          if(ci==7)
             FileWriteString(out,"<td>"+(RG_JournalConditionIsComplete(conditions) ? "&#10003;" : "&#10007;")+"</td>");
-         else if(ci==14 && row[ci]==RG_JournalCheckMark())
+         else if(ci==15 && row[ci]==RG_JournalCheckMark())
             FileWriteString(out,"<td>&#10003;</td>");
-         else if(ci==11 && row[ci]==RG_JournalCheckMark())
+         else if(ci==12 && row[ci]==RG_JournalCheckMark())
             FileWriteString(out,"<td>&#10003;</td>");
          else FileWriteString(out,"<td>"+RG_JournalHtmlEscape(row[ci])+"</td>");
       }

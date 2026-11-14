@@ -6,6 +6,7 @@
 #include <Trade/RG_PositionSizer.mqh>
 #include <Trade/RG_Broker.mqh>
 #include <Trade/RG_PositionManager.mqh>
+#include <Trade/RG_MultiTP.mqh>
 
 //====================================================
 // Modify Order
@@ -37,7 +38,7 @@ bool RG_ModifyOrder(
    if(!result)
    {
       Print(
-         "RiskGuard Modify Error : ",
+         "HAMI Modify Error : ",
          GetLastError()
       );
 
@@ -51,7 +52,10 @@ bool RG_ModifyOrder(
 // Apply Initial Protection
 //====================================================
 
-bool RG_ApplyInitialProtection(int ticket)
+// tpPointsOverride >= 0 : Take Profit distance (broker points) of THIS order
+//                          (0 = no TP). Used when SET opens one order per TP.
+// tpPointsOverride  < 0 : the Preview's farthest TP (single order).
+bool RG_ApplyInitialProtectionEx(int ticket,int tpPointsOverride)
 {
    if(ticket<=0)
       return(false);
@@ -63,7 +67,9 @@ bool RG_ApplyInitialProtection(int ticket)
       RG_RuntimeStopLoss();
 
    int runtimeTP=
-      RG_RuntimeTakeProfit();
+      (tpPointsOverride>=0 ?
+       tpPointsOverride :
+       RG_RuntimeTakeProfit());
 
    double sl=0;
    double tp=0;
@@ -136,16 +142,17 @@ bool RG_ApplyInitialProtection(int ticket)
    // Nothing to modify
    //-------------------------------------------------
 
-   if(sl<=0 && tp<=0)
-      return(true);
+   bool ok=true;
 
-   return(
-      RG_ModifyOrder(
-         ticket,
-         sl,
-         tp
-      )
-   );
+   if(sl>0 || tp>0)
+      ok=RG_ModifyOrder(ticket,sl,tp);
+
+   return(ok);
+}
+
+bool RG_ApplyInitialProtection(int ticket)
+{
+   return(RG_ApplyInitialProtectionEx(ticket,-1));
 }
 
 //====================================================
@@ -176,7 +183,7 @@ int RG_SendBuyOrder()
          10,
          0,
          0,
-         "RiskGuard BUY",
+         "HAMI BUY",
          RG_RuntimeMagicNumber(),
          0,
          clrNONE
@@ -185,7 +192,7 @@ int RG_SendBuyOrder()
    if(ticket<0)
    {
       Print(
-         "RiskGuard BUY OrderSend Error : ",
+         "HAMI BUY OrderSend Error : ",
          GetLastError()
       );
 
@@ -197,7 +204,7 @@ int RG_SendBuyOrder()
    if(!RG_ApplyInitialProtection(ticket))
    {
       Print(
-         "RiskGuard BUY protection failed. Ticket=",
+         "HAMI BUY protection failed. Ticket=",
          ticket
       );
    }
@@ -233,7 +240,7 @@ int RG_SendSellOrder()
          10,
          0,
          0,
-         "RiskGuard SELL",
+         "HAMI SELL",
          RG_RuntimeMagicNumber(),
          0,
          clrNONE
@@ -242,7 +249,7 @@ int RG_SendSellOrder()
    if(ticket<0)
    {
       Print(
-         "RiskGuard SELL OrderSend Error : ",
+         "HAMI SELL OrderSend Error : ",
          GetLastError()
       );
 
@@ -254,12 +261,119 @@ int RG_SendSellOrder()
    if(!RG_ApplyInitialProtection(ticket))
    {
       Print(
-         "RiskGuard SELL protection failed. Ticket=",
+         "HAMI SELL protection failed. Ticket=",
          ticket
       );
    }
 
    return(ticket);
+}
+
+//====================================================
+// SET with TP1 / TP2 / TP3: one order per take profit
+//
+// Returns the ticket of the first (nearest TP) order, or -1.
+// With a single order (no TP, one TP, or a volume that cannot be divided)
+// this is exactly the classic BUY / SELL order.
+//====================================================
+
+int RG_SendMarketSplit(int direction)
+{
+   g_RG_SplitLastTotal=0.0;
+
+   double total=RG_GetVolume();
+
+   int n=RG_SplitAllocate(total,Symbol());
+
+   if(n<=1)
+   {
+      if(direction==OP_BUY)
+         return(RG_SendBuyOrder());
+
+      return(RG_SendSellOrder());
+   }
+
+   // One limit check for the whole trade.
+   if(!RG_CheckPositionLimit())
+      return(-1);
+
+   RefreshRates();
+
+   if(!RG_CheckVolumeLimit(total))
+      return(-1);
+
+   int type=(direction==OP_BUY ? OP_BUY : OP_SELL);
+   int gid=RG_SplitNewGroupId();
+
+   // The allocation is a global: keep a copy, the next calls reuse it.
+   int    count=g_RG_SplitCount;
+   int    levels[3];
+   double lots[3];
+
+   for(int c=0;c<count;c++)
+   {
+      levels[c]=g_RG_SplitLevel[c];
+      lots[c]=g_RG_SplitLots[c];
+   }
+
+   int first=-1;
+   int opened=0;
+
+   for(int i=0;i<count;i++)
+   {
+      RefreshRates();
+
+      double price=(type==OP_BUY ? Ask : Bid);
+
+      ResetLastError();
+
+      int ticket=
+         OrderSend(
+            Symbol(),
+            type,
+            lots[i],
+            price,
+            10,
+            0,
+            0,
+            RG_SplitComment(gid,levels[i]),
+            RG_RuntimeMagicNumber(),
+            0,
+            clrNONE
+         );
+
+      if(ticket<0)
+      {
+         Print(
+            "HAMI split order TP",levels[i],
+            " failed. Lots=",DoubleToString(lots[i],2),
+            " Error=",GetLastError()
+         );
+
+         continue;
+      }
+
+      Sleep(300);
+
+      if(!RG_ApplyInitialProtectionEx(ticket,RG_RuntimeTPPoints(levels[i])))
+      {
+         Print(
+            "HAMI split protection failed. Ticket=",
+            ticket
+         );
+      }
+
+      if(first<0)
+         first=ticket;
+
+      opened++;
+      g_RG_SplitLastTotal+=lots[i];
+   }
+
+   if(opened<count)
+      Print("HAMI: only ",opened," of ",count," TP orders were opened.");
+
+   return(first);
 }
 
 //====================================================

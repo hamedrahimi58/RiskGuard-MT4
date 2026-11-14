@@ -37,7 +37,7 @@ bool RG_CheckVolumeLimit(double lot)
    if(lot>RG_RuntimeMaxLot())
    {
       Print(
-         "RiskGuard: Lot limit exceeded. Requested: ",
+         "HAMI: Lot limit exceeded. Requested: ",
          DoubleToString(lot,2),
          " Max: ",
          DoubleToString(RG_RuntimeMaxLot(),2)

@@ -1,4 +1,13 @@
 #property strict
+#property copyright   "HAMI"
+#property description "HAMI - risk management and trade panel"
+
+// Header logo (24-bit BMP, drawn on the header colour). Embedded in the EX4,
+// so no external file is needed. Source BMPs live in MQL4\\Include\\HAMI.
+#resource "\\Include\\HAMI\\HAMI_logo_36.bmp"
+#resource "\\Include\\HAMI\\HAMI_logo_44.bmp"
+#resource "\\Include\\HAMI\\HAMI_logo_52.bmp"
+#resource "\\Include\\HAMI\\HAMI_logo_64.bmp"
 
 // Temporarily suppress MT4 chart shortcuts for a Backspace key press only.
 bool g_RG_BackspaceKeyboardRestorePending=false;
@@ -35,7 +44,9 @@ input color RG_CandleTimerColor = clrWhite;
 
 #include <Trade/RG_RiskFree.mqh>
 #include <Trade/RG_Trailing.mqh>
+#include <Trade/RG_SplitManager.mqh>
 #include <Trade/RG_TakeProfit.mqh>
+#include <Trade/RG_MultiTP.mqh>
 
 #include <RG_Journal.mqh>
 #include <RG_GUI.mqh>
@@ -312,7 +323,7 @@ int RG_SendPendingOrder(
       tp))
    {
       Print(
-         "RiskGuard Pending validation failed. Symbol=",
+         "HAMI Pending validation failed. Symbol=",
          symbol,
          " Type=",
          pendingType
@@ -357,7 +368,7 @@ int RG_SendPendingOrder(
       int error=GetLastError();
 
       Print(
-         "RiskGuard Pending OrderSend failed. ",
+         "HAMI Pending OrderSend failed. ",
          "Symbol=",symbol,
          " Type=",pendingType,
          " Lots=",DoubleToString(lots,2),
@@ -371,13 +382,65 @@ int RG_SendPendingOrder(
    }
 
    Print(
-      "RiskGuard Pending order opened. ",
+      "HAMI Pending order opened. ",
       "Ticket=",ticket,
       " Symbol=",symbol,
       " Type=",pendingType
    );
 
    return(ticket);
+}
+
+// SET of a pending order with TP1 / TP2 / TP3: one pending order per TP
+// (see RG_SplitCore.mqh). Returns the first ticket, or -1.
+int RG_SendPendingSplit(int pendingType,double lot,double entry,double sl)
+{
+   g_RG_SplitLastTotal=0.0;
+
+   int n=RG_SplitAllocate(lot,Symbol());
+
+   if(n<=0)
+      return(RG_SendPendingOrder(Symbol(),pendingType,lot,entry,sl,0.0,"HAMI Pending"));
+
+   if(n==1)
+      return(RG_SendPendingOrder(Symbol(),pendingType,lot,entry,sl,g_RG_SplitTP[0],"HAMI Pending"));
+
+   int gid=RG_SplitNewGroupId();
+
+   int    count=n;
+   int    levels[3];
+   double lots[3];
+   double tps[3];
+
+   for(int c=0;c<count;c++)
+   {
+      levels[c]=g_RG_SplitLevel[c];
+      lots[c]=g_RG_SplitLots[c];
+      tps[c]=g_RG_SplitTP[c];
+   }
+
+   int first=-1;
+
+   for(int i=0;i<count;i++)
+   {
+      int t=RG_SendPendingOrder(
+               Symbol(),
+               pendingType,
+               lots[i],
+               entry,
+               sl,
+               tps[i],
+               RG_SplitComment(gid,levels[i])
+            );
+
+      if(t>0 && first<0)
+         first=t;
+
+      if(t>0)
+         g_RG_SplitLastTotal+=lots[i];
+   }
+
+   return(first);
 }
 
 //====================================================
@@ -542,7 +605,7 @@ bool RG_PanelBreakEvenTicket(int ticket)
       clrNONE))
    {
       Print(
-         "RiskGuard BE failed. Ticket=",
+         "HAMI BE failed. Ticket=",
          ticket,
          " Error=",
          GetLastError()
@@ -581,11 +644,589 @@ bool RG_PanelRiskFreeTicket(int ticket)
 
 void RG_EnableNativeTradeLevels()
 {
+   // The native MT4 Entry / SL / TP lines of the open positions are always
+   // shown, exactly as if no EA were attached. (After SET the RiskGuard
+   // Preview disappears and these lines show the position.)
    ChartSetInteger(
       0,
       CHART_SHOW_TRADE_LEVELS,
       true
    );
+}
+
+//====================================================
+// EDIT BOXES (PYR, PARTS / VOLUME %, Special Times)
+//
+// In this EA an OBJ_EDIT only receives the keyboard after it has been
+// SELECTED by code when it is clicked (the same recipe the Journal date
+// fields use). Without this the boxes look editable but ignore typing.
+//====================================================
+
+string g_RG_FocusEditName="";
+uint   g_RG_FocusEditTick=0;
+string g_RG_FocusBuf="";
+string g_RG_FocusOrig="";
+bool   g_RG_FocusFresh=false;
+
+bool RG_IsFocusableEdit(string name)
+{
+   int idx=0;
+
+   if(StringFind(name,"RG_SPL_",0)==0 &&
+      (StringFind(name,"RG_SPL_PARTS",0)==0 ||
+       StringFind(name,"RG_SPL_P1",0)==0 ||
+       StringFind(name,"RG_SPL_P2",0)==0))
+      return(true);
+
+   if(name==RG_PREFIX+"PYR_PCT" || name==RG_PREFIX+"PYR_N")
+      return(true);
+
+   if(name==RG_GUI_KELLY_CAP)
+      return(true);
+
+   if(RG_ST_IsTimeObject(name,idx) || RG_ST_IsLabelObject(name,idx))
+      return(true);
+
+   return(false);
+}
+
+// 1 = number, 2 = time HH:MM, 3 = free text (Special Times label)
+int RG_FocusKind(string name)
+{
+   int idx=0;
+
+   if(RG_ST_IsTimeObject(name,idx))
+      return(2);
+
+   if(RG_ST_IsLabelObject(name,idx))
+      return(3);
+
+   return(1);
+}
+
+// Special Times Time / Label box finished (Enter, click away or native ENDEDIT).
+bool RG_ST_PanelEndEdit(string sparam)
+{
+   int idx=-1;
+   bool isTime=RG_ST_IsTimeObject(sparam,idx);
+   bool isLabel=RG_ST_IsLabelObject(sparam,idx);
+
+   if(!((isTime || isLabel) && idx>=0 && idx<10))
+      return(false);
+
+   string tn=RG_GUI_ST_TimeName(idx);
+   string ln=RG_GUI_ST_LabelName(idx);
+   string tm=ObjectGetString(0,tn,OBJPROP_TEXT);
+   string lb=ObjectGetString(0,ln,OBJPROP_TEXT);
+
+   // An empty label box means "no label" (NONE).
+   if(StringLen(lb)==0)
+      lb="NONE";
+
+   if(isTime)
+   {
+      int mins=-1;
+
+      if(RG_ST_ParseTime(tm,mins))
+         RG_SpecialTimesSetEvent(idx,RG_SpecialTimesGetEnabled(idx),tm,lb,RG_SpecialTimesGetColor(idx));
+      else
+         ObjectSetString(0,tn,OBJPROP_TEXT,RG_SpecialTimesGetTime(idx));
+   }
+   else
+   {
+      RG_SpecialTimesSetEvent(idx,RG_SpecialTimesGetEnabled(idx),tm,lb,RG_SpecialTimesGetColor(idx));
+      ObjectSetString(0,ln,OBJPROP_TEXT,RG_GUI_ST_DisplayLabel(idx,lb));
+   }
+
+   ObjectSetInteger(0,sparam,OBJPROP_SELECTED,false);
+   RG_GUI_UpdateToolsPanel();
+   RG_SpecialTimesUpdate();
+   ChartRedraw();
+   return(true);
+}
+
+// Panel edit box finished: apply the value.
+bool RG_PanelEditEnded(string name)
+{
+   if(RG_GUI_KellyCapHandleEndEdit(name))
+      return(true);
+
+   if(RG_PYRUI_HandleEndEdit(name))
+      return(true);
+
+   if(RG_SPLITUI_HandleEndEdit(name))
+      return(true);
+
+   return(RG_ST_PanelEndEdit(name));
+}
+
+void RG_FocusEditRelease(string name)
+{
+   if(ObjectFind(0,name)>=0 && RG_IsFocusableEdit(name))
+   {
+      ObjectSetInteger(0,name,OBJPROP_SELECTED,false);
+      ObjectSetInteger(0,name,OBJPROP_BORDER_COLOR,clrDimGray);
+   }
+
+   if(g_RG_FocusEditName==name)
+      g_RG_FocusEditName="";
+}
+
+// Finish the edit of the focused box: cancel=true restores the old text.
+void RG_FocusEditCommit(string name,bool cancel)
+{
+   if(name=="")
+      return;
+
+   if(ObjectFind(0,name)<0)
+   {
+      if(g_RG_FocusEditName==name)
+         g_RG_FocusEditName="";
+
+      return;
+   }
+
+   if(cancel)
+      ObjectSetString(0,name,OBJPROP_TEXT,g_RG_FocusOrig);
+   else
+      ObjectSetString(0,name,OBJPROP_TEXT,g_RG_FocusBuf);
+
+   RG_FocusEditRelease(name);
+
+   Print("RG edit commit: ",name," cancel=",cancel," value='",ObjectGetString(0,name,OBJPROP_TEXT),"'");
+
+   if(!cancel)
+      RG_PanelEditEnded(name);
+
+   Print("RG edit done: ",name);
+   ChartRedraw();
+}
+
+// NOTE: in this EA native OBJ_EDIT typing does not reach the box (the
+// Journal fields work only because CHARTEVENT_KEYDOWN feeds them). The
+// panel boxes use the same method: after a click the box owns the keyboard
+// and RG_FocusEditKey builds its text.
+void RG_FocusEdit(string name)
+{
+   if(ObjectFind(0,name)<0)
+      return;
+
+   // Locked boxes (dimmed) stay locked.
+   if(RG_SPLITUI_IsLocked(name))
+      return;
+
+   if(g_RG_FocusEditName==name)
+   {
+      g_RG_FocusEditTick=GetTickCount();
+      return;
+   }
+
+   // Another box was being edited: keep what was typed there.
+   if(g_RG_FocusEditName!="")
+      RG_FocusEditCommit(g_RG_FocusEditName,false);
+
+   g_RG_FocusEditName=name;
+   g_RG_FocusEditTick=GetTickCount();
+   g_RG_FocusOrig=ObjectGetString(0,name,OBJPROP_TEXT);
+   g_RG_FocusBuf=g_RG_FocusOrig;
+   g_RG_FocusFresh=true;
+
+   ObjectSetInteger(0,name,OBJPROP_READONLY,true);
+   ObjectSetInteger(0,name,OBJPROP_SELECTED,false);
+   ObjectSetInteger(0,name,OBJPROP_BORDER_COLOR,clrDodgerBlue);
+
+   ChartSetInteger(0,CHART_KEYBOARD_CONTROL,true);
+   ChartRedraw();
+
+   Print("RG edit focus: ",name," text='",g_RG_FocusOrig,"'");
+}
+
+// Keyboard of the focused panel box. Returns true when the key was used.
+bool RG_FocusEditKey(int key,string flags)
+{
+   string name=g_RG_FocusEditName;
+
+   if(name=="")
+      return(false);
+
+   if(ObjectFind(0,name)<0)
+   {
+      g_RG_FocusEditName="";
+      return(false);
+   }
+
+   g_RG_FocusEditTick=GetTickCount();
+
+   if(key==13)
+   {
+      RG_FocusEditCommit(name,false);
+      return(true);
+   }
+
+   if(key==27)
+   {
+      RG_FocusEditCommit(name,true);
+      return(true);
+   }
+
+   int kind=RG_FocusKind(name);
+   string cur=g_RG_FocusBuf;
+
+   if(key==8)
+   {
+      if(g_RG_FocusFresh)
+         cur="";
+      else if(StringLen(cur)>0)
+         cur=StringSubstr(cur,0,StringLen(cur)-1);
+
+      g_RG_FocusFresh=false;
+   }
+   else if(key==46)
+   {
+      cur="";
+      g_RG_FocusFresh=false;
+   }
+   else
+   {
+      string ch="";
+
+      if(kind==3)
+      {
+         // Label: plain ASCII path first (no DLL call). Letters are upper
+         // case, Shift gives lower case. Other layouts fall back to the
+         // Windows translation only for keys outside the ASCII map.
+         ch=RG_GUI_JournalKeyChar(key);
+
+         if(ch!="" && key>=65 && key<=90 && GetAsyncKeyState(16)<0)
+            StringToLower(ch);
+
+         if(ch=="" && key>=186 && key<=222)
+            ch=RG_GUI_JournalDescriptionKeyText(key,flags);
+
+         Print("RG label key=",key," ch='",ch,"' buf='",g_RG_FocusBuf,"'");
+      }
+      else
+      {
+         if(key>=48 && key<=57)
+            ch=CharToString((uchar)key);
+         else if(key>=96 && key<=105)
+            ch=CharToString((uchar)(key-96+48));
+         else if(key==190 || key==110 || key==188)
+            ch=".";
+         else if(kind==2 && (key==186 || key==58))
+            ch=":";
+
+         if(ch=="")
+            return(true);
+
+         if(kind==1 && StringFind("0123456789.",ch,0)<0)
+            return(true);
+
+         if(kind==2 && StringFind("0123456789:",ch,0)<0)
+            return(true);
+      }
+
+      if(ch=="")
+         return(true);
+
+      int maxLen=(kind==3 ? 24 : (kind==2 ? 5 : 6));
+
+      if(g_RG_FocusFresh)
+      {
+         cur="";
+         g_RG_FocusFresh=false;
+      }
+
+      if(StringLen(cur)<maxLen)
+         cur+=ch;
+
+      // Time: the colon is added after the hour digits.
+      if(kind==2 && StringLen(cur)==2 && StringFind(cur,":",0)<0)
+         cur+=":";
+   }
+
+   g_RG_FocusBuf=cur;
+   ObjectSetString(0,name,OBJPROP_TEXT,cur+"|");
+   ChartRedraw();
+
+   return(true);
+}
+
+// Click coordinates -> editable box under the mouse.
+bool RG_FocusEditAt(int x,int y)
+{
+   for(int i=ObjectsTotal()-1;i>=0;i--)
+   {
+      string name=ObjectName(i);
+
+      if(!RG_IsFocusableEdit(name))
+         continue;
+
+      if(ObjectGetInteger(0,name,OBJPROP_TYPE)!=OBJ_EDIT)
+         continue;
+
+      int ox=(int)ObjectGetInteger(0,name,OBJPROP_XDISTANCE);
+      int oy=(int)ObjectGetInteger(0,name,OBJPROP_YDISTANCE);
+      int ow=(int)ObjectGetInteger(0,name,OBJPROP_XSIZE);
+      int oh=(int)ObjectGetInteger(0,name,OBJPROP_YSIZE);
+
+      if(x>=ox && x<=ox+ow && y>=oy && y<=oy+oh)
+      {
+         if(RG_SPLITUI_IsLocked(name))
+            return(false);
+
+         RG_FocusEdit(name);
+         return(true);
+      }
+   }
+
+   return(false);
+}
+
+//====================================================
+// BACKSPACE SELF-HEALING GUARD
+//
+// MT4's Backspace deletes the most recently created chart objects, which
+// are the panel items. Disabling chart keyboard control (above) is not
+// enough when Backspace is pressed several times in a row. This guard
+// remembers the static panel objects after every panel rebuild; if some
+// of them disappear right after a Backspace, the panel (and the chart
+// drawings) are rebuilt immediately. Nothing is touched otherwise.
+//====================================================
+
+string g_RG_GuardNames[700];
+int    g_RG_GuardCount=0;
+int    g_RG_GuardEpochSeen=-1;
+uint   g_RG_LastBackspaceTick=0;
+uint   g_RG_GuardLastRun=0;
+
+bool RG_GuardIsPanelObject(string name)
+{
+   if(StringFind(name,RG_PREFIX,0)!=0)
+      return(false);
+
+   // Objects with their own lifecycle are not part of the static panel.
+   if(StringFind(name,"RG_ST_",0)==0)
+      return(false);
+
+   if(StringFind(name,RG_NEWS_OBJ_PREFIX,0)==0)
+      return(false);
+
+   if(StringFind(name,RG_GUI_JV_PREFIX,0)==0)
+      return(false);
+
+   if(StringFind(name,RG_TS_PREFIX,0)==0)
+      return(false);
+
+   // Position rows are rebuilt dynamically.
+   if(StringFind(name,RG_GUI_POS_PREFIX,0)==0)
+      return(false);
+
+   return(true);
+}
+
+void RG_PanelGuard()
+{
+   // Learn the panel objects once after every rebuild.
+   if(g_RG_GuardEpochSeen!=g_RG_GUI_PanelEpoch)
+   {
+      g_RG_GuardCount=0;
+
+      for(int i=0;i<ObjectsTotal() && g_RG_GuardCount<700;i++)
+      {
+         string name=ObjectName(i);
+
+         if(RG_GuardIsPanelObject(name))
+         {
+            g_RG_GuardNames[g_RG_GuardCount]=name;
+            g_RG_GuardCount++;
+         }
+      }
+
+      g_RG_GuardEpochSeen=g_RG_GUI_PanelEpoch;
+      return;
+   }
+
+   // Only react shortly after a Backspace press.
+   if(g_RG_LastBackspaceTick==0)
+      return;
+
+   uint now=GetTickCount();
+
+   if(now-g_RG_LastBackspaceTick>8000)
+   {
+      g_RG_LastBackspaceTick=0;
+      return;
+   }
+
+   if(now-g_RG_GuardLastRun<300)
+      return;
+
+   g_RG_GuardLastRun=now;
+
+   bool missing=false;
+
+   for(int k=0;k<g_RG_GuardCount;k++)
+   {
+      if(ObjectFind(0,g_RG_GuardNames[k])<0)
+      {
+         missing=true;
+         break;
+      }
+   }
+
+   if(!missing)
+      return;
+
+   // Rebuild the panel and the chart drawings.
+   RG_CreatePanel();
+   RG_UpdateGUI();
+   RG_UpdateFooter();
+
+   RG_TV_SigClearAll();
+   RG_TV_RedrawPreview();
+
+   ChartRedraw();
+}
+
+//====================================================
+// MULTI-TP: chart events for the TP PLAN card (panel) and the Preview.
+// Returns true when the event was consumed.
+//====================================================
+
+bool RG_OverlayEvent(
+   const int id,
+   const long &lparam,
+   const double &dparam,
+   const string &sparam)
+{
+   bool handled=false;
+
+   // Keyboard of the focused panel box (PARTS, VOLUME %, PYR, Special Times).
+   if(id==CHARTEVENT_KEYDOWN && g_RG_FocusEditName!="")
+   {
+      if(RG_FocusEditKey((int)lparam,sparam))
+         return(true);
+   }
+
+   // Click anywhere else finishes the edit and keeps the typed value.
+   if(g_RG_FocusEditName!="")
+   {
+      if(id==CHARTEVENT_OBJECT_CLICK &&
+         sparam!=g_RG_FocusEditName && !RG_IsFocusableEdit(sparam))
+         RG_FocusEditCommit(g_RG_FocusEditName,false);
+   }
+
+   if(id==CHARTEVENT_OBJECT_ENDEDIT)
+   {
+      // The edit box is released (it was selected to receive the keyboard).
+      RG_FocusEditRelease(sparam);
+
+      handled=RG_PYRUI_HandleEndEdit(sparam);
+
+      // PARTS / VOLUME % of the split (panel)
+      if(!handled)
+         handled=RG_SPLITUI_HandleEndEdit(sparam);
+   }
+   else if(id==CHARTEVENT_MOUSE_MOVE)
+   {
+      // Entry checklist: opens under the mouse, hides again when it leaves.
+      RG_GUI_JournalChecklistMouse((int)lparam,(int)dparam);
+
+      // Preview zones may only move up / down: keep their time (x) fixed
+      // while the left mouse button is held.
+      if((StringToInteger(sparam)&1)!=0)
+         RG_TV_PinPreviewZones();
+
+      return(false);
+   }
+   else if(id==CHARTEVENT_CLICK)
+   {
+      // Some MT4 builds deliver a click on an edit box as a plain chart click.
+      if(RG_FocusEditAt((int)lparam,(int)dparam))
+      {
+         ChartRedraw();
+         return(true);
+      }
+
+      if(g_RG_FocusEditName!="")
+         RG_FocusEditCommit(g_RG_FocusEditName,false);
+
+      return(false);
+   }
+   else if(id==CHARTEVENT_OBJECT_CLICK)
+   {
+      // Click on an editable box: give it the keyboard.
+      if(RG_IsFocusableEdit(sparam))
+      {
+         RG_FocusEdit(sparam);
+         ChartRedraw();
+         return(true);
+      }
+
+      handled=RG_PYRUI_HandleClick(sparam);
+   }
+   else if(id==CHARTEVENT_OBJECT_CHANGE)
+   {
+      // Price typed into the MT4 object properties dialog of a Preview edge.
+      handled=RG_TV_HandlePreviewDrag(sparam);
+   }
+   else if(id==CHARTEVENT_OBJECT_DELETE)
+   {
+      // Delete events are enabled for the Preview edges only. Every other
+      // object (panel rows are rebuilt all the time) keeps its previous
+      // behaviour: no reaction at all.
+      if(StringFind(sparam,RG_TV_PREFIX,0)!=0)
+      {
+         // Special Times line / label deleted by the trader: remember it.
+         if(RG_ST_HandleObjectDelete(sparam))
+            return(true);
+
+         // A panel object vanished right after Backspace: heal immediately.
+         if(g_RG_LastBackspaceTick!=0 &&
+            StringFind(sparam,RG_PREFIX,0)==0)
+            RG_PanelGuard();
+
+         return(true);
+      }
+
+      // Backspace (not Delete) was pressed a moment ago: Preview objects
+      // vanished by accident. Restore them instead of reading the event as
+      // "the trader deleted this TP".
+      if(g_RG_LastBackspaceTick!=0 &&
+         GetTickCount()-g_RG_LastBackspaceTick<8000)
+      {
+         RG_TV_RedrawPreview();
+         ChartRedraw();
+         return(true);
+      }
+
+      handled=RG_TV_HandlePreviewDelete(sparam);
+
+      // Our own redraws also raise delete events: keep this path light.
+      if(handled)
+      {
+         if(RG_RuntimePreviewActive())
+            RG_GUI_UpdateRiskInfo();
+
+         ChartRedraw();
+      }
+
+      return(handled);
+   }
+   else if(id==CHARTEVENT_CHART_CHANGE)
+   {
+      RG_TV_RedrawPreview();
+      return(false);
+   }
+
+   if(!handled)
+      return(false);
+
+   RG_UpdateFooter();
+   ChartRedraw();
+
+   return(true);
 }
 
 void RG_CaptureChartState()
@@ -691,7 +1332,7 @@ void RG_CandleTimerUpdate()
          return;
       ObjectSetInteger(0,RG_CANDLE_TIMER_OBJECT,OBJPROP_ANCHOR,ANCHOR_LEFT);
       ObjectSetInteger(0,RG_CANDLE_TIMER_OBJECT,OBJPROP_FONTSIZE,10);
-      ObjectSetString(0,RG_CANDLE_TIMER_OBJECT,OBJPROP_FONT,"Arial");
+      ObjectSetString(0,RG_CANDLE_TIMER_OBJECT,OBJPROP_FONT,"Times New Roman");
       ObjectSetInteger(0,RG_CANDLE_TIMER_OBJECT,OBJPROP_SELECTABLE,false);
       ObjectSetInteger(0,RG_CANDLE_TIMER_OBJECT,OBJPROP_HIDDEN,true);
       ObjectSetInteger(0,RG_CANDLE_TIMER_OBJECT,OBJPROP_BACK,false);
@@ -742,8 +1383,11 @@ int OnInit()
       // The visualization itself is redrawn after the panel is initialized.
    }
 
-   // MT4 owns real Entry / SL / TP visualization.
+   // After SET the position is shown by the native MT4 trade levels.
    RG_EnableNativeTradeLevels();
+
+   // Needed so deleting a TP line of the Preview removes that TP.
+   ChartSetInteger(0,CHART_EVENT_OBJECT_DELETE,true);
 
    // Native MT4 trade levels remain enabled.
    // Closed-trade history markers are not controlled through
@@ -827,7 +1471,14 @@ void OnDeinit(const int reason)
 
    RG_TrailingSetupClose();
    RG_TV_DeleteTradeVisualization();
+   RG_TV_DeleteLiveZones();
    RG_SpecialTimesDelete();
+
+   ChartSetInteger(0,CHART_EVENT_OBJECT_DELETE,false);
+
+   // Give the user the native MT4 trade levels back when RiskGuard leaves.
+   if(reason!=REASON_CHARTCHANGE)
+      ChartSetInteger(0,CHART_SHOW_TRADE_LEVELS,true);
 
    // News and Sessions are chart objects, so remove them explicitly on EA
    // deinitialization. They will be recreated cleanly after reinitialization.
@@ -849,7 +1500,7 @@ void OnTimer()
    // Backspace. MT4 may process its native chart shortcut after CHARTEVENT_KEYDOWN.
    // Keyboard control is restored on the next mouse interaction instead.
    RG_CandleTimerUpdate();
-   RG_SpecialTimesUpdate();
+   RG_SpecialTimesUpdateThrottled();
 
    if(!RG_LicenseIsValid())
    {
@@ -864,6 +1515,28 @@ void OnTimer()
    RG_GUI_UpdateSessionVisualization();
    RG_JournalUpdate();
    RG_ProcessPositionManager();
+
+   // Multi-TP engine + live position overlay.
+   RG_ProcessSplitGroups();
+   RG_GUI_JournalChecklistTimer();
+
+   // Safety: forget an edit focus that was never released.
+   if(g_RG_FocusEditName!="" &&
+      (ObjectFind(0,g_RG_FocusEditName)<0 ||
+       GetTickCount()-g_RG_FocusEditTick>180000))
+      g_RG_FocusEditName="";
+
+   // Native Entry / SL / TP lines must stay visible (checked every few seconds).
+   static uint rgLastLevelsCheck=0;
+
+   if(GetTickCount()-rgLastLevelsCheck>5000)
+   {
+      rgLastLevelsCheck=GetTickCount();
+
+      if(ChartGetInteger(0,CHART_SHOW_TRADE_LEVELS)==0)
+         RG_EnableNativeTradeLevels();
+   }
+   RG_PanelGuard();
 
    RG_UpdateGUI();
    RG_UpdateFooter();
@@ -880,7 +1553,7 @@ void OnTimer()
 void OnTick()
 {
    RefreshRates();
-   RG_SpecialTimesUpdate();
+   RG_SpecialTimesUpdateThrottled();
 
    if(!RG_LicenseIsValid())
    {
@@ -900,6 +1573,10 @@ void OnTick()
 
    // Trailing is controlled independently per position by its TR button.
    RG_ProcessTrailing();
+
+   // Split orders: when a TP order is closed by its TP the other orders of
+   // the same trade get the configured SL management.
+   RG_ProcessSplitGroups();
 
    RG_UpdateGUI();
    RG_UpdateFooter();
@@ -1056,6 +1733,11 @@ void OnChartEvent(
    const double &dparam,
    const string &sparam)
 {
+   // HAMI: a clicked panel button must not stay in the dark "pressed" look.
+   if(id==CHARTEVENT_OBJECT_CLICK && StringFind(sparam,RG_PREFIX)==0 &&
+      ObjectFind(0,sparam)>=0 && ObjectGetInteger(0,sparam,OBJPROP_TYPE)==OBJ_BUTTON)
+      ObjectSetInteger(0,sparam,OBJPROP_STATE,false);
+
    // Restore keyboard control only after a subsequent mouse interaction.
    // Restoring it on the next timer tick was too early on some MT4 builds,
    // allowing the terminal's native Backspace shortcut to delete chart objects.
@@ -1074,12 +1756,14 @@ void OnChartEvent(
    // Keep keyboard control disabled until the next mouse interaction so MT4
    // cannot immediately run its native chart shortcut after this handler.
    if(id==CHARTEVENT_KEYDOWN && (int)lparam==8 &&
+      g_RG_FocusEditName=="" &&
       !(g_RG_GUI_JournalDescriptionOpen && g_RG_GUI_JournalDescriptionEditFocused) &&
       !(g_RG_GUI_JournalReportOpen && g_RG_GUI_JournalReportEditFocused) &&
       !(g_RG_GUI_JournalEditType>=0 && g_RG_GUI_JournalEditFocused))
    {
       ChartSetInteger(0,CHART_KEYBOARD_CONTROL,false);
       g_RG_BackspaceKeyboardRestorePending=true;
+      g_RG_LastBackspaceTick=GetTickCount();
       return;
    }
    // Locked builds keep the panel visible but ignore all chart controls.
@@ -1088,6 +1772,12 @@ void OnChartEvent(
       RG_LicenseApplyStatus();
       return;
    }
+
+   //=================================================
+   // MULTI-TP: TP PLAN WINDOW, PREVIEW CHIPS, POSITION OVERLAY
+   //=================================================
+   if(RG_OverlayEvent(id,lparam,dparam,sparam))
+      return;
 
    //=================================================
    // JOURNAL CHECKLIST FOLLOWS MAIN CHART / INDICATOR RESIZE
@@ -1343,37 +2033,8 @@ void OnChartEvent(
    //=================================================
    if(id==CHARTEVENT_OBJECT_ENDEDIT)
    {
-      int idx=-1;
-      bool isTime=RG_ST_IsTimeObject(sparam,idx);
-      bool isLabel=RG_ST_IsLabelObject(sparam,idx);
-      if((isTime || isLabel) && idx>=0 && idx<10)
-      {
-         string tn=RG_GUI_ST_TimeName(idx);
-         string ln=RG_GUI_ST_LabelName(idx);
-         string tm=ObjectGetString(0,tn,OBJPROP_TEXT);
-         string lb=ObjectGetString(0,ln,OBJPROP_TEXT);
-
-         if(isTime)
-         {
-            int mins=-1;
-            if(RG_ST_ParseTime(tm,mins))
-               RG_SpecialTimesSetEvent(idx,RG_SpecialTimesGetEnabled(idx),tm,lb,RG_SpecialTimesGetColor(idx));
-            else
-               ObjectSetString(0,tn,OBJPROP_TEXT,RG_SpecialTimesGetTime(idx));
-         }
-         else
-         {
-            if(StringLen(lb)==0) lb="SPECIAL "+IntegerToString(idx+1);
-            RG_SpecialTimesSetEvent(idx,RG_SpecialTimesGetEnabled(idx),tm,lb,RG_SpecialTimesGetColor(idx));
-            ObjectSetString(0,ln,OBJPROP_TEXT,lb);
-         }
-
-         ObjectSetInteger(0,sparam,OBJPROP_SELECTED,false);
-         RG_GUI_UpdateToolsPanel();
-         RG_SpecialTimesUpdate();
-         ChartRedraw();
+      if(RG_ST_PanelEndEdit(sparam))
          return;
-      }
    }
 
    //=================================================
@@ -1718,6 +2379,15 @@ void OnChartEvent(
          RG_CreatePanel();
          return;
       }
+      // Collapse / expand the entry checklist.
+      if(sparam==RG_GUI_JV_PREFIX+"COLL")
+      {
+         RG_GUI_JournalChecklistToggle();
+         RG_GUI_DeleteJournalRev2Objects();
+         RG_GUI_CreateJournalPreviewPopup();
+         ChartRedraw();
+         return;
+      }
       // Small page controls in the preview drawer.
       if(sparam==RG_GUI_JV_PREFIX+"PP" || sparam==RG_GUI_JV_PREFIX+"PN")
       {
@@ -1879,12 +2549,23 @@ void OnChartEvent(
       // Time / Label fields are standard MT4 OBJ_EDIT controls.
       // MT4 handles focus and typing natively; saving occurs on ENDEDIT.
       // PANEL TITLE = collapse / expand the complete panel
-      if(sparam==RG_GUI_PANEL_TOGGLE)
+      if(sparam==RG_GUI_PANEL_TOGGLE || sparam==RG_GUI_HEADER_LOGO ||
+         StringFind(sparam,RG_PREFIX+"FX_HDR")==0)
       {
          if(RG_GUI_ConsumePanelToggleClick())
             return;
 
          RG_GUI_TogglePanel();
+         return;
+      }
+
+      // ZONES = live zones of open positions on / off
+      if(sparam==RG_GUI_LVZ_BTN)
+      {
+         RG_TV_SetLiveZonesEnabled(!RG_TV_LiveZonesEnabled());
+         RG_GUI_UpdateLiveZonesButton();
+         RG_ProcessLiveZones();
+         ChartRedraw();
          return;
       }
 
@@ -2094,7 +2775,6 @@ void OnChartEvent(
          {
             double entry=RG_RuntimePreviewEntry();
             double sl=RG_RuntimePreviewSL();
-            double tp=RG_RuntimePreviewTP();
 
             double lot=RG_GUI_CalculateRiskLot(
                direction,entry,sl
@@ -2126,14 +2806,13 @@ void OnChartEvent(
                "..."
             );
 
-            ticket=RG_SendPendingOrder(
-               Symbol(),
+            // One pending order per TP (a single one when the volume cannot
+            // be divided or only one TP exists).
+            ticket=RG_SendPendingSplit(
                pendingType,
                lot,
                entry,
-               sl,
-               tp,
-               "RiskGuard Pending"
+               sl
             );
 
             if(ticket>0)
@@ -2141,7 +2820,7 @@ void OnChartEvent(
                if(RG_JournalEnabled() && RG_JournalEntryMode()==0)
                {
                   if(OrderSelect(ticket,SELECT_BY_TICKET,MODE_TRADES))
-                     RG_JournalAttachEntryMeta(ticket,OrderOpenPrice(),OrderStopLoss(),OrderTakeProfit(),OrderLots());
+                     RG_JournalAttachEntryMeta(ticket,OrderOpenPrice(),OrderStopLoss(),OrderTakeProfit(),(g_RG_SplitLastTotal>0.0 ? g_RG_SplitLastTotal : OrderLots()));
                }
                RG_JournalEndPreview();
                if(RG_JournalEnabled() && RG_JournalEntryMode()==1)
@@ -2151,6 +2830,7 @@ void OnChartEvent(
                RG_ClearMainPreviewState();
                RG_TrailingSetupClose();
    RG_TV_DeleteTradeVisualization();
+               // The Preview ends here: native MT4 levels show the orders.
                RG_ClearPendingMode();
                RG_GUI_DeleteJournalRev2Objects();
                RG_CreatePanel();
@@ -2172,23 +2852,21 @@ void OnChartEvent(
          }
          else
          {
+            // One order per TP (a single order when the volume cannot be
+            // divided or only one TP exists).
             if(direction==OP_BUY)
-            {
                RG_MainStatus("SET: Sending BUY...");
-               ticket=RG_SendBuyOrder();
-            }
             else
-            {
                RG_MainStatus("SET: Sending SELL...");
-               ticket=RG_SendSellOrder();
-            }
+
+            ticket=RG_SendMarketSplit(direction);
 
             if(ticket>0)
             {
                if(RG_JournalEnabled() && RG_JournalEntryMode()==0)
                {
                   if(OrderSelect(ticket,SELECT_BY_TICKET,MODE_TRADES))
-                     RG_JournalAttachEntryMeta(ticket,OrderOpenPrice(),OrderStopLoss(),OrderTakeProfit(),OrderLots());
+                     RG_JournalAttachEntryMeta(ticket,OrderOpenPrice(),OrderStopLoss(),OrderTakeProfit(),(g_RG_SplitLastTotal>0.0 ? g_RG_SplitLastTotal : OrderLots()));
                }
                RG_JournalEndPreview();
                if(RG_JournalEnabled() && RG_JournalEntryMode()==1)
@@ -2199,6 +2877,7 @@ void OnChartEvent(
                RG_TrailingSetupClose();
    RG_TV_DeleteTradeVisualization();
                RG_EnableNativeTradeLevels();
+               // The Preview ends here: native MT4 levels show the positions.
                RG_ClearPendingMode();
                RG_GUI_DeleteJournalRev2Objects();
                RG_CreatePanel();
@@ -2351,6 +3030,23 @@ void OnChartEvent(
 
          if(ticket>0)
          {
+            // The X button of a PENDING row is "CANCEL ORDER".
+            bool isPending=
+               (OrderSelect(ticket,SELECT_BY_TICKET) &&
+                RG_GUI_IsPendingType(OrderType()));
+
+            if(isPending)
+            {
+               if(RG_CancelPendingOrder(ticket))
+                  RG_MainStatus(
+                     "Pending order cancelled"
+                  );
+               else
+                  RG_MainStatus(
+                     "Cancel failed"
+                  );
+            }
+            else
             if(RG_ClosePosition(ticket))
                RG_MainStatus(
                   "Position closed"
@@ -2365,6 +3061,37 @@ void OnChartEvent(
          RG_UpdateGUI();
          RG_UpdateFooter();
 
+         return;
+      }
+
+      // Per-position live zones on / off
+      if(RG_GUI_IsPositionObject(
+         sparam,RG_GUI_POS_ZONE))
+      {
+         int zTicket=
+            RG_GUI_TicketFromPositionObject(
+               sparam,RG_GUI_POS_ZONE
+            );
+
+         if(zTicket>0)
+         {
+            int zKey=RG_TV_LvKeyForTicket(zTicket);
+            bool zOn=RG_TV_LvPosEnabled(zKey);
+
+            RG_TV_LvSetPosEnabled(zKey,!zOn);
+            RG_MainStatus(
+               zOn ?
+               "Zones OFF for this position" :
+               (RG_TV_LiveZonesEnabled() ?
+                "Zones ON for this position" :
+                "Zones ON for this position (master ZONES is OFF)")
+            );
+         }
+
+         RG_ProcessLiveZones();
+         RG_UpdateGUI();
+         RG_UpdateFooter();
+         ChartRedraw();
          return;
       }
 

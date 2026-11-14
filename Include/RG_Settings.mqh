@@ -74,15 +74,101 @@ input int StopLossPips = 100; // PIP distance
 
 
 //====================================================
-// SINGLE TAKE PROFIT
+// JOURNAL: KELLY RISK SUGGESTION
+//
+// Full Kelly (f) is far too aggressive for trading (often 15-40% per trade).
+// The Journal therefore also shows a practical risk:
+//   SAFE RISK = min( Kelly f * JournalKellyFraction , JournalKellyMaxRiskPercent )
+// and makes no suggestion before JournalKellyMinTrades closed trades.
 //====================================================
 
+input string RG_SECTION_KELLY =
+   "========== JOURNAL: KELLY RISK ==========";
+
+input double JournalKellyFraction       = 0.25; // part of full Kelly that is used (0.25 = quarter Kelly)
+input double JournalKellyMaxRiskPercent = 2.0;  // never suggest more than this % risk per trade
+input int    JournalKellyMinTrades      = 30;   // minimum closed trades for a suggestion
+
+//====================================================
+// PYRAMID POSITION SIZING  (only in % risk mode)
+//
+// The money risk of a new position is the normal % risk of the balance PLUS
+// a share of the net result of the last closed trades:
+//
+//   risk = balance * Risk% + (net result of last N trades) * PyramidPercent
+//
+// Winning streaks raise the volume, losing streaks lower it. If the lowered
+// volume falls below the broker minimum lot the position is NOT ALLOWED.
+// The three values can also be changed live in the ALLOWED LOT card of the
+// panel; these inputs are only the first-run defaults.
+//====================================================
+
+input string RG_SECTION_PYRAMID =
+   "========== PYRAMID POSITION SIZING ==========";
+
+input bool   UsePyramid     = false;  // Pyramid sizing ON at start
+input double PyramidPercent = 20.0;   // % of the last trades' net result
+input int    PyramidTrades  = 4;      // how many closed trades are summed
+
+//====================================================
+// MULTI TAKE PROFIT  (TP1 nearest ... TP3 farthest)
+//
+// UseTakeProfit = false  -> no TP levels at all.
+// UseTakeProfit = true   -> the Preview is created with TP1 / TP2 / TP3
+//                           (drag the zone edges, Delete removes a TP).
+//
+// SET opens ONE ORDER PER TAKE PROFIT, all with the same Stop Loss:
+//   TP1 order = TP1_ClosePercent  of the volume
+//   TP2 order = TP2_ClosePercent  of the volume
+//   TP3 order = whatever remains  (the farthest TP always gets the rest)
+// Every order is a normal MT4 position with its own native Entry / SL / TP
+// lines. A volume that cannot be divided (e.g. 0.01 lot) is given to the
+// farthest TP: one order on TP3.
+//
+// Default TP levels are derived from the Preview SL distance (R):
+//   TP1 = InitialRR * R
+//   TP2 = TP1 + TP2_ExtraR * R
+//   TP3 = TP2 + TP3_ExtraR * R
+// so TP1 < TP2 < TP3 is always true by construction.
+//====================================================
+
+// What happens to the OTHER orders of the trade when a TP order is closed by
+// its take profit.
+enum ENUM_RG_TP_SL_ACTION
+{
+   RG_TPSL_NONE = 0,   // Keep SL
+   RG_TPSL_BE   = 1,   // Move SL to Break-Even (Entry)
+   RG_TPSL_RF   = 2,   // Move SL to Risk-Free (Entry + spread + commission)
+   RG_TPSL_PREV = 3    // Move SL to previous TP (TP1 -> Entry)
+};
+
 input string RG_SECTION_TP =
-   "========== SINGLE TAKE PROFIT ==========";
+   "========== MULTI TAKE PROFIT ==========";
 
 input bool UseTakeProfit = true;
 
-input int TakeProfitPips = 200; // PIP distance
+// Legacy single-TP distance. Kept so saved presets still load.
+// Multi-TP levels are derived from InitialRR / TP2_ExtraR / TP3_ExtraR.
+input int TakeProfitPips = 200; // PIP distance (legacy fallback)
+
+input double TP2_ExtraR = 1.0;   // TP2 distance beyond TP1 (in R)
+input double TP3_ExtraR = 1.0;   // TP3 distance beyond TP2 (in R)
+
+// Share of the volume of each TP order. Editable in the Preview (boxes next
+// to the TP lines). The TP3 order receives the remainder.
+input int TP1_ClosePercent = 40;
+input int TP2_ClosePercent = 30;
+input int TP3_ClosePercent = 30;
+
+// Management of the remaining orders when the TPn order reaches its TP.
+input ENUM_RG_TP_SL_ACTION TP1_SLAction = RG_TPSL_BE;
+input ENUM_RG_TP_SL_ACTION TP2_SLAction = RG_TPSL_PREV;
+input ENUM_RG_TP_SL_ACTION TP3_SLAction = RG_TPSL_NONE;
+
+// Arm the per-position Trailing engine on the remaining orders.
+input bool TP1_ArmTrailing = false;
+input bool TP2_ArmTrailing = false;
+input bool TP3_ArmTrailing = false;
 
 
 //====================================================

@@ -31,18 +31,18 @@ input RG_ST_LabelDisplayMode RG_ST_LabelMode=RG_ST_LABEL_TIME_AND_LABEL;
 input int  RG_ST_BarHeight=26;
 input int  RG_ST_BarMargin=4;
 input int  RG_ST_FontSize=9;
-input string RG_ST_Font="Arial";
+input string RG_ST_Font="Times New Roman";
 
-input string RG_ST_01_Time="03:00"; input string RG_ST_01_Label="NONE"; input color RG_ST_01_Color=clrGold; input bool RG_ST_01_Enable=false;
-input string RG_ST_02_Time="08:00"; input string RG_ST_02_Label="NONE"; input color RG_ST_02_Color=clrOrange; input bool RG_ST_02_Enable=false;
-input string RG_ST_03_Time="09:00"; input string RG_ST_03_Label="NONE"; input color RG_ST_03_Color=clrAqua; input bool RG_ST_03_Enable=false;
-input string RG_ST_04_Time="10:00"; input string RG_ST_04_Label="GOOD FOR X"; input color RG_ST_04_Color=clrLime; input bool RG_ST_04_Enable=false;
-input string RG_ST_05_Time="11:30"; input string RG_ST_05_Label="LONDON"; input color RG_ST_05_Color=clrViolet; input bool RG_ST_05_Enable=false;
-input string RG_ST_06_Time="13:30"; input string RG_ST_06_Label="NONE"; input color RG_ST_06_Color=clrTomato; input bool RG_ST_06_Enable=false;
-input string RG_ST_07_Time="15:00"; input string RG_ST_07_Label="NONE"; input color RG_ST_07_Color=clrDeepSkyBlue; input bool RG_ST_07_Enable=false;
-input string RG_ST_08_Time="16:00"; input string RG_ST_08_Label="IMPORTANT"; input color RG_ST_08_Color=clrWhite; input bool RG_ST_08_Enable=false;
-input string RG_ST_09_Time="19:00"; input string RG_ST_09_Label="GOOD FOR CONTINUE"; input color RG_ST_09_Color=clrYellow; input bool RG_ST_09_Enable=false;
-input string RG_ST_10_Time="23:55"; input string RG_ST_10_Label="MARKET CLOSE"; input color RG_ST_10_Color=clrAqua; input bool RG_ST_10_Enable=false;
+string RG_ST_01_Time="03:00"; string RG_ST_01_Label="NONE"; color RG_ST_01_Color=clrGold; bool RG_ST_01_Enable=false;
+string RG_ST_02_Time="08:00"; string RG_ST_02_Label="NONE"; color RG_ST_02_Color=clrOrange; bool RG_ST_02_Enable=false;
+string RG_ST_03_Time="09:00"; string RG_ST_03_Label="NONE"; color RG_ST_03_Color=clrAqua; bool RG_ST_03_Enable=false;
+string RG_ST_04_Time="10:00"; string RG_ST_04_Label="GOOD FOR X"; color RG_ST_04_Color=clrLime; bool RG_ST_04_Enable=false;
+string RG_ST_05_Time="11:30"; string RG_ST_05_Label="LONDON"; color RG_ST_05_Color=clrViolet; bool RG_ST_05_Enable=false;
+string RG_ST_06_Time="13:30"; string RG_ST_06_Label="NONE"; color RG_ST_06_Color=clrTomato; bool RG_ST_06_Enable=false;
+string RG_ST_07_Time="15:00"; string RG_ST_07_Label="NONE"; color RG_ST_07_Color=clrDeepSkyBlue; bool RG_ST_07_Enable=false;
+string RG_ST_08_Time="16:00"; string RG_ST_08_Label="IMPORTANT"; color RG_ST_08_Color=clrWhite; bool RG_ST_08_Enable=false;
+string RG_ST_09_Time="19:00"; string RG_ST_09_Label="GOOD FOR CONTINUE"; color RG_ST_09_Color=clrYellow; bool RG_ST_09_Enable=false;
+string RG_ST_10_Time="23:55"; string RG_ST_10_Label="MARKET CLOSE"; color RG_ST_10_Color=clrAqua; bool RG_ST_10_Enable=false;
 
 #define RG_ST_PREFIX "RG_ST_"
 #define RG_ST_BAR RG_ST_PREFIX+"BAR"
@@ -51,6 +51,24 @@ input string RG_ST_10_Time="23:55"; input string RG_ST_10_Label="MARKET CLOSE"; 
 #define RG_ST_GV_PREFIX "RG_ST_CFG_"
 // Must match RG_GUI object names without depending on RG_GUI include order.
 #define RG_ST_GUI_TOOLS_PREFIX "RG_TOOLS_ST_"
+
+// Muted, solid line colour: dark chart -> the event colour faded toward the
+// background; light chart -> a darkened version of it.
+color RG_ST_DimColor(color c)
+{
+   int r=(int)(c&0xFF), g=(int)((c>>8)&0xFF), b=(int)((c>>16)&0xFF);
+   color bg=(color)ChartGetInteger(0,CHART_COLOR_BACKGROUND);
+   int br=(int)(bg&0xFF), bgG=(int)((bg>>8)&0xFF), bb=(int)((bg>>16)&0xFF);
+   if((br+bgG+bb)/3<128)
+   {
+      r=(r+br)/2; g=(g+bgG)/2; b=(b+bb)/2;
+   }
+   else
+   {
+      r=(r*60)/100; g=(g*60)/100; b=(b*60)/100;
+   }
+   return((color)(r|(g<<8)|(b<<16)));
+}
 
 struct RG_ST_Event { bool enabled; string hhmm; string label; color textColor; int minutes; };
 RG_ST_Event g_RG_ST_Events[10];
@@ -149,17 +167,60 @@ color RG_SpecialTimesGetColor(int i)
    return(g_RG_ST_Events[i].textColor);
 }
 
+// Special Times are edited in the TOOLS tab of the panel and saved per
+// ACCOUNT (not per chart), so they survive timeframe changes, chart
+// re-opening and terminal restarts. The values below the inputs are only the
+// first-run defaults.
 string RG_ST_ConfigFile()
 {
-   return("RiskGuard_ST_"+IntegerToString(AccountNumber())+"_"+IntegerToString((int)ChartID())+".dat");
+   return("RiskGuard_ST2_"+IntegerToString(AccountNumber())+".csv");
 }
 
 void RG_ST_SaveFile()
 {
-   int h=FileOpen(RG_ST_ConfigFile(),FILE_COMMON|FILE_WRITE|FILE_TXT|FILE_ANSI);
+   int h=FileOpen(RG_ST_ConfigFile(),FILE_COMMON|FILE_WRITE|FILE_CSV|FILE_ANSI,';');
    if(h==INVALID_HANDLE) return;
+
    for(int i=0;i<10;i++)
-      FileWrite(h,i,(g_RG_ST_Events[i].enabled?1:0),g_RG_ST_Events[i].minutes,(int)g_RG_ST_Events[i].textColor,g_RG_ST_Events[i].label);
+   {
+      string lab=g_RG_ST_Events[i].label;
+      StringReplace(lab,";",",");
+
+      FileWrite(h,i,(g_RG_ST_Events[i].enabled?1:0),g_RG_ST_Events[i].minutes,(int)g_RG_ST_Events[i].textColor,lab);
+   }
+
+   FileClose(h);
+}
+
+// Apply what the trader saved from the panel over the defaults.
+void RG_ST_LoadFile()
+{
+   if(!FileIsExist(RG_ST_ConfigFile(),FILE_COMMON))
+      return;
+
+   int h=FileOpen(RG_ST_ConfigFile(),FILE_COMMON|FILE_READ|FILE_CSV|FILE_ANSI,';');
+   if(h==INVALID_HANDLE) return;
+
+   for(int n=0;n<10 && !FileIsEnding(h);n++)
+   {
+      int idx=(int)FileReadNumber(h);
+      int en=(int)FileReadNumber(h);
+      int mins=(int)FileReadNumber(h);
+      int col=(int)FileReadNumber(h);
+      string lab=FileReadString(h);
+
+      if(idx<0 || idx>=10)
+         continue;
+
+      g_RG_ST_Events[idx].enabled=(en!=0 && mins>=0);
+      g_RG_ST_Events[idx].minutes=mins;
+      g_RG_ST_Events[idx].hhmm=RG_ST_TimeText(mins);
+      g_RG_ST_Events[idx].textColor=(color)col;
+
+      if(StringLen(lab)>0)
+         g_RG_ST_Events[idx].label=lab;
+   }
+
    FileClose(h);
 }
 
@@ -298,6 +359,9 @@ void RG_ST_LoadEvents()
       string k=RG_ST_GV(i,"E"); if(GlobalVariableCheck(k)) g_RG_ST_Events[i].enabled=(GlobalVariableGet(k)>0.5);
       k=RG_ST_GV(i,"C"); if(GlobalVariableCheck(k)) g_RG_ST_Events[i].textColor=(color)((int)GlobalVariableGet(k));
    }
+
+   // Times / labels / colours / ON-OFF saved from the panel win.
+   RG_ST_LoadFile();
 }
 
 bool RG_ST_TimeframeAllowed()
@@ -306,8 +370,86 @@ bool RG_ST_TimeframeAllowed()
    return(tf==PERIOD_M1 || tf==PERIOD_M5 || tf==PERIOD_M15);
 }
 
+//====================================================
+// LINES DELETED BY THE TRADER STAY DELETED
+//
+// A vertical line / label deleted by hand (Delete or Backspace) is remembered
+// per event and day, so the updater (and a re-attached EA) does not draw it
+// again. RiskGuard's own deletions (redraw every minute, clear past, event OFF)
+// are not remembered.
+//====================================================
+
+uint g_RG_ST_SelfDeleteTick=0;
+
+void RG_ST_MarkSelfDelete()
+{
+   g_RG_ST_SelfDeleteTick=GetTickCount();
+}
+
+string RG_ST_DelKey(int event1,string suffix)
+{
+   return("RGSTD_"+IntegerToString(event1)+"_"+suffix);
+}
+
+bool RG_ST_UserDeleted(int event1,string suffix)
+{
+   return(GlobalVariableCheck(RG_ST_DelKey(event1,suffix)));
+}
+
+// Called for every deleted chart object. Returns true when it was a Special
+// Times object.
+bool RG_ST_HandleObjectDelete(string name)
+{
+   string prefix="";
+   string other="";
+
+   if(StringFind(name,RG_ST_MARK_PREFIX,0)==0)
+   {
+      prefix=RG_ST_MARK_PREFIX;
+      other=RG_ST_EVENT_PREFIX;
+   }
+   else if(StringFind(name,RG_ST_EVENT_PREFIX,0)==0)
+   {
+      prefix=RG_ST_EVENT_PREFIX;
+      other=RG_ST_MARK_PREFIX;
+   }
+   else
+      return(false);
+
+   // Our own redraw / cleanup: nothing to remember.
+   if(GetTickCount()-g_RG_ST_SelfDeleteTick<2500)
+      return(true);
+
+   string rest=StringSubstr(name,StringLen(prefix));
+   int us=StringFind(rest,"_",0);
+
+   if(us<=0)
+      return(true);
+
+   int event1=(int)StringToInteger(StringSubstr(rest,0,us));
+   string suffix=StringSubstr(rest,us+1);
+
+   if(event1<1 || event1>10 || StringLen(suffix)!=8)
+      return(true);
+
+   GlobalVariableSet(RG_ST_DelKey(event1,suffix),1.0);
+
+   // The line and its label go together.
+   string companion=other+IntegerToString(event1)+"_"+suffix;
+
+   if(ObjectFind(0,companion)>=0)
+   {
+      RG_ST_MarkSelfDelete();
+      ObjectDelete(0,companion);
+   }
+
+   return(true);
+}
+
 void RG_ST_DeleteObjects()
 {
+   RG_ST_MarkSelfDelete();
+
    // Remove all objects owned by Special Times from EVERY chart subwindow,
    // including dated historical occurrences. Objects in indicator windows must
    // also be deleted when the timeframe is not allowed. This is used only when the feature is disabled or hidden
@@ -364,6 +506,8 @@ string RG_ST_DateSuffix(datetime dt)
 
 void RG_ST_DeleteEventObject(int i)
 {
+   RG_ST_MarkSelfDelete();
+
    // Historical occurrences are date-suffixed; stale ones are pruned in DrawEvents.
    string baseA=RG_ST_EVENT_PREFIX+IntegerToString(i+1)+"_";
    string baseB=RG_ST_MARK_PREFIX+IntegerToString(i+1)+"_";
@@ -383,6 +527,8 @@ void RG_ST_DrawEvents()
    datetime todayStart=now-secIntoDay;
    datetime oldestDay=todayStart-6*86400; // keep today plus the previous six days
    datetime cutoff=todayStart-7*86400;    // weekly cleanup boundary
+
+   RG_ST_MarkSelfDelete();
 
    // Remove only dated Special Times objects older than the seven-day retention
    // window. Do not remove an event merely because its scheduled time has passed.
@@ -417,13 +563,18 @@ void RG_ST_DrawEvents()
          datetime dt=dayStart+g_RG_ST_Events[i].minutes*60;
          if(dt<oldestDay || dt>now+86400) continue;
          string suffix=RG_ST_DateSuffix(dt);
+
+         // Deleted by the trader: stays deleted.
+         if(RG_ST_UserDeleted(i+1,suffix))
+            continue;
+
          string mark=RG_ST_MARK_PREFIX+IntegerToString(i+1)+"_"+suffix;
          string name=RG_ST_EVENT_PREFIX+IntegerToString(i+1)+"_"+suffix;
          int targetWindow=(g_RG_ST_DisplayWindowMode==RG_ST_DISPLAY_FIRST_INDICATOR ? 1 : 0);
          if(ObjectFind(0,mark)<0) ObjectCreate(0,mark,OBJ_VLINE,targetWindow,dt,0);
          else ObjectSetInteger(0,mark,OBJPROP_TIME1,dt);
-         ObjectSetInteger(0,mark,OBJPROP_COLOR,g_RG_ST_Events[i].textColor);
-         ObjectSetInteger(0,mark,OBJPROP_STYLE,STYLE_DOT);
+         ObjectSetInteger(0,mark,OBJPROP_COLOR,RG_ST_DimColor(g_RG_ST_Events[i].textColor));
+         ObjectSetInteger(0,mark,OBJPROP_STYLE,STYLE_SOLID);
          ObjectSetInteger(0,mark,OBJPROP_WIDTH,1);
          ObjectSetInteger(0,mark,OBJPROP_SELECTABLE,false);
          ObjectSetInteger(0,mark,OBJPROP_SELECTED,false);
@@ -434,9 +585,9 @@ void RG_ST_DrawEvents()
          double topPrice=WindowPriceMax(targetWindow);
          double bottomPrice=WindowPriceMin(targetWindow);
          if(topPrice<=bottomPrice) continue;
-         int level=i%4;
+         // All Special Times labels share ONE height (no per-event stagger).
          double range=topPrice-bottomPrice;
-         double labelPrice=bottomPrice+(range*(0.04+(level*0.045)));
+         double labelPrice=bottomPrice+(range*0.04);
          string display=(g_RG_ST_LabelDisplayMode==RG_ST_LABEL_TIME_ONLY ?
                          RG_ST_TimeText(g_RG_ST_Events[i].minutes) :
                          g_RG_ST_Events[i].label+" "+RG_ST_TimeText(g_RG_ST_Events[i].minutes));
@@ -474,7 +625,30 @@ void RG_SpecialTimesInit()
    ChartRedraw();
 }
 
+// Speed: the periodic updaters (OnTick / OnTimer) call
+// RG_SpecialTimesUpdateThrottled(), so the heavy redraw of the event lines
+// (object scan + ~1000 property writes) runs at most every 500 ms instead of
+// on every tick. Calls caused by a user action use RG_SpecialTimesUpdate() and
+// update immediately.
+uint g_RG_ST_LastDrawTick=0;
+bool g_RG_ST_Throttle=false;
+
+void RG_SpecialTimesUpdateThrottled();
+
 void RG_SpecialTimesUpdate()
+{
+   g_RG_ST_Throttle=false;
+   RG_SpecialTimesUpdateCore();
+}
+
+void RG_SpecialTimesUpdateThrottled()
+{
+   g_RG_ST_Throttle=true;
+   RG_SpecialTimesUpdateCore();
+   g_RG_ST_Throttle=false;
+}
+
+void RG_SpecialTimesUpdateCore()
 {
    if(!g_RG_ST_Initialized){RG_SpecialTimesInit();return;}
    if(!RG_ST_Enable || !RG_ST_TimeframeAllowed()){RG_ST_DeleteObjects();return;}
@@ -484,8 +658,11 @@ void RG_SpecialTimesUpdate()
    if(w!=g_RG_ST_LastWidth||h!=g_RG_ST_LastHeight||m!=g_RG_ST_LastMinute)
    {
       g_RG_ST_LastWidth=w;g_RG_ST_LastHeight=h;g_RG_ST_LastMinute=m;
-      RG_ST_DeleteObjects();RG_ST_DrawEvents();ChartRedraw();return;
+      RG_ST_DeleteObjects();RG_ST_DrawEvents();g_RG_ST_LastDrawTick=GetTickCount();ChartRedraw();return;
    }
+   uint nowTick=GetTickCount();
+   if(g_RG_ST_Throttle && g_RG_ST_LastDrawTick!=0 && (uint)(nowTick-g_RG_ST_LastDrawTick)<500) return;
+   g_RG_ST_LastDrawTick=nowTick;
    RG_ST_DrawEvents();
 }
 
@@ -494,6 +671,8 @@ void RG_SpecialTimesUpdate()
 // occurrences remain and will be recreated by the normal updater if needed.
 void RG_SpecialTimesClearPast()
 {
+   RG_ST_MarkSelfDelete();
+
    datetime now=TimeCurrent();
    int secIntoDay=TimeHour(now)*3600+TimeMinute(now)*60+TimeSeconds(now);
    datetime todayStart=now-secIntoDay;

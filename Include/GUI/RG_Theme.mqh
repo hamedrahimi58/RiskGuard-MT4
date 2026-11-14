@@ -12,6 +12,24 @@
 #define __RG_THEME_MQH__
 
 //----------------------------------------------------
+// HAMI central palette (single source for the whole panel)
+// RG_GUI_* colours in RG_GUI.mqh are mapped to these.
+//----------------------------------------------------
+#define RG_PAL_BG            C'8,14,30'
+#define RG_PAL_HEADER        C'12,22,48'
+#define RG_PAL_CARD          C'14,26,56'
+#define RG_PAL_CARD_ALT      C'17,31,66'
+#define RG_PAL_BORDER        C'28,70,150'
+#define RG_PAL_TEXT          C'236,241,250'
+#define RG_PAL_MUTED         C'140,156,188'
+#define RG_PAL_ACCENT        C'24,104,255'
+#define RG_PAL_ACCENT_LIGHT  C'94,200,255'
+#define RG_PAL_GREEN         C'30,160,90'
+#define RG_PAL_RED           C'205,55,65'
+#define RG_PAL_GOLD          C'224,172,36'
+#define RG_PAL_EDIT_BG       C'7,14,34'
+
+//----------------------------------------------------
 // Background
 //----------------------------------------------------
 #define RG_COLOR_BACKGROUND      C'35,35,35'
