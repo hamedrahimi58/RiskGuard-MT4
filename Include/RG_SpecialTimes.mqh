@@ -73,12 +73,21 @@ color RG_ST_DimColor(color c)
 struct RG_ST_Event { bool enabled; string hhmm; string label; color textColor; int minutes; };
 RG_ST_Event g_RG_ST_Events[10];
 bool g_RG_ST_Initialized=false;
-bool g_RG_ST_PastCleared=false;
+// "Clear past" cutoff as a day key (YYYYMMDD, 0 = nothing cleared). Occurrences
+// on days BEFORE this day are never drawn again. It is stored per chart and
+// does not expire, so the cleared history stays gone after restarting MT4 and
+// on the following days; days from the cutoff on keep being drawn normally.
+int g_RG_ST_ClearedBeforeKey=0;
 
 int RG_ST_TodayKey()
 {
    datetime now=TimeCurrent();
    return(TimeYear(now)*10000+TimeMonth(now)*100+TimeDay(now));
+}
+
+int RG_ST_DayKeyOf(datetime t)
+{
+   return(TimeYear(t)*10000+TimeMonth(t)*100+TimeDay(t));
 }
 
 string RG_ST_PastClearedGV()
@@ -94,6 +103,39 @@ int g_RG_ST_LastMinute=-1;
 string RG_ST_ModeGV(string field)
 {
    return(RG_ST_GV_PREFIX+IntegerToString(AccountNumber())+"_"+IntegerToString((int)ChartID())+"_MODE_"+field);
+}
+
+// MASTER ON/OFF for ALL Special Times (HAMI10h). Account-wide (like the saved
+// event list), default ON. The ON/OFF state of each single event is kept as it is.
+string RG_ST_MasterGV()
+{
+   return(RG_ST_GV_PREFIX+IntegerToString(AccountNumber())+"_MASTER");
+}
+
+bool RG_SpecialTimesMasterOn()
+{
+   string k=RG_ST_MasterGV();
+   if(!GlobalVariableCheck(k)) return(true);
+   return(GlobalVariableGet(k)>0.5);
+}
+
+bool g_RG_ST_MasterWasOff=false;
+
+// true = master is OFF: nothing is drawn. Lines are removed once, not on every tick.
+bool RG_ST_MasterBlocked()
+{
+   if(RG_SpecialTimesMasterOn())
+   {
+      g_RG_ST_MasterWasOff=false;
+      return(false);
+   }
+   if(!g_RG_ST_MasterWasOff)
+   {
+      RG_ST_DeleteObjects();
+      g_RG_ST_MasterWasOff=true;
+      ChartRedraw();
+   }
+   return(true);
 }
 
 RG_ST_DisplayWindowMode RG_SpecialTimesGetDisplayWindow()
@@ -189,6 +231,9 @@ void RG_ST_SaveFile()
       FileWrite(h,i,(g_RG_ST_Events[i].enabled?1:0),g_RG_ST_Events[i].minutes,(int)g_RG_ST_Events[i].textColor,lab);
    }
 
+   // Row 99 = master ON/OFF (survives a terminal restart even if the global variable expired).
+   FileWrite(h,99,(RG_SpecialTimesMasterOn()?1:0),0,0,"MASTER");
+
    FileClose(h);
 }
 
@@ -201,13 +246,19 @@ void RG_ST_LoadFile()
    int h=FileOpen(RG_ST_ConfigFile(),FILE_COMMON|FILE_READ|FILE_CSV|FILE_ANSI,';');
    if(h==INVALID_HANDLE) return;
 
-   for(int n=0;n<10 && !FileIsEnding(h);n++)
+   for(int n=0;n<11 && !FileIsEnding(h);n++)
    {
       int idx=(int)FileReadNumber(h);
       int en=(int)FileReadNumber(h);
       int mins=(int)FileReadNumber(h);
       int col=(int)FileReadNumber(h);
       string lab=FileReadString(h);
+
+      if(idx==99)
+      {
+         GlobalVariableSet(RG_ST_MasterGV(),(en!=0)?1.0:0.0);
+         continue;
+      }
 
       if(idx<0 || idx>=10)
          continue;
@@ -312,6 +363,24 @@ bool RG_SpecialTimesToggleEvent(int i)
    GlobalVariableSet(RG_ST_GV(i,"E"),g_RG_ST_Events[i].enabled?1.0:0.0);
    RG_ST_SaveFile();
    return(g_RG_ST_Events[i].enabled);
+}
+
+// Switch ALL Special Times on/off at once. Single-event states are not touched.
+void RG_SpecialTimesSetMaster(bool on)
+{
+   GlobalVariableSet(RG_ST_MasterGV(),on?1.0:0.0);
+   RG_ST_SaveFile();
+   g_RG_ST_LastMinute=-1; // force a full redraw when switched back on
+   if(on)
+   {
+      g_RG_ST_MasterWasOff=false;
+      RG_SpecialTimesUpdate();
+   }
+   else
+   {
+      RG_ST_MasterBlocked();
+   }
+   ChartRedraw();
 }
 
 void RG_ST_LoadEvents()
@@ -528,6 +597,16 @@ void RG_ST_DrawEvents()
    datetime oldestDay=todayStart-6*86400; // keep today plus the previous six days
    datetime cutoff=todayStart-7*86400;    // weekly cleanup boundary
 
+   // Cleared history: anything dated before the clear day is removed as well.
+   if(g_RG_ST_ClearedBeforeKey>10000000)
+   {
+      datetime clearedDay=StringToTime(StringFormat("%04d.%02d.%02d",
+                          g_RG_ST_ClearedBeforeKey/10000,
+                          (g_RG_ST_ClearedBeforeKey/100)%100,
+                          g_RG_ST_ClearedBeforeKey%100));
+      if(clearedDay>cutoff) cutoff=clearedDay;
+   }
+
    RG_ST_MarkSelfDelete();
 
    // Remove only dated Special Times objects older than the seven-day retention
@@ -558,8 +637,8 @@ void RG_ST_DrawEvents()
       if(!g_RG_ST_Events[i].enabled) { RG_ST_DeleteEventObject(i); continue; }
       for(int day=0;day<7;day++)
       {
-         if(g_RG_ST_PastCleared && day>0) continue;
          datetime dayStart=todayStart-day*86400;
+         if(g_RG_ST_ClearedBeforeKey>0 && RG_ST_DayKeyOf(dayStart)<g_RG_ST_ClearedBeforeKey) continue;
          datetime dt=dayStart+g_RG_ST_Events[i].minutes*60;
          if(dt<oldestDay || dt>now+86400) continue;
          string suffix=RG_ST_DateSuffix(dt);
@@ -602,7 +681,10 @@ void RG_ST_DrawEvents()
          ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
          ObjectSetInteger(0,name,OBJPROP_SELECTED,false);
          ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
-         ObjectSetInteger(0,name,OBJPROP_BACK,false);
+         // HAMI10zO: BACK=true. With BACK=false the vertical time label was drawn
+         // ABOVE older panel objects, so a letter of it peeked out between the
+         // SPECIAL TIMES and ALL ON buttons (reported by the user).
+         ObjectSetInteger(0,name,OBJPROP_BACK,true);
          ObjectSetInteger(0,name,OBJPROP_ZORDER,120);
       }
    }
@@ -611,12 +693,12 @@ void RG_ST_DrawEvents()
 void RG_SpecialTimesInit()
 {
    RG_ST_LoadEvents();
-   // Keep the user's clear-history action across MT4/EA restarts for the
-   // current broker-server day. A new day starts a fresh history window.
+   // Keep the user's clear-history action permanently (across MT4/EA restarts
+   // and new days): the stored value is the first day that may be drawn.
    string clearedKey=RG_ST_PastClearedGV();
-   g_RG_ST_PastCleared=(GlobalVariableCheck(clearedKey) &&
-                        (int)GlobalVariableGet(clearedKey)==RG_ST_TodayKey());
+   g_RG_ST_ClearedBeforeKey=(GlobalVariableCheck(clearedKey) ? (int)GlobalVariableGet(clearedKey) : 0);
    g_RG_ST_Initialized=true;
+   if(RG_ST_MasterBlocked()) return;
    if(!RG_ST_Enable || !RG_ST_TimeframeAllowed()){RG_ST_DeleteObjects();return;}
    RG_ST_DrawEvents();
    g_RG_ST_LastWidth=(int)ChartGetInteger(0,CHART_WIDTH_IN_PIXELS,0);
@@ -651,6 +733,7 @@ void RG_SpecialTimesUpdateThrottled()
 void RG_SpecialTimesUpdateCore()
 {
    if(!g_RG_ST_Initialized){RG_SpecialTimesInit();return;}
+   if(RG_ST_MasterBlocked()) return;
    if(!RG_ST_Enable || !RG_ST_TimeframeAllowed()){RG_ST_DeleteObjects();return;}
    int w=(int)ChartGetInteger(0,CHART_WIDTH_IN_PIXELS,0);
    int h=(int)ChartGetInteger(0,CHART_HEIGHT_IN_PIXELS,0);
@@ -677,10 +760,10 @@ void RG_SpecialTimesClearPast()
    int secIntoDay=TimeHour(now)*3600+TimeMinute(now)*60+TimeSeconds(now);
    datetime todayStart=now-secIntoDay;
 
-   // Keep the clear operation persistent for the current EA session: otherwise
-   // the normal updater immediately recreates the deleted historical objects.
-   g_RG_ST_PastCleared=true;
-   GlobalVariableSet(RG_ST_PastClearedGV(),(double)RG_ST_TodayKey());
+   // Persistent cutoff (stored, no expiry): otherwise the normal updater, or the
+   // next start of MT4, recreates the deleted historical objects.
+   g_RG_ST_ClearedBeforeKey=RG_ST_TodayKey();
+   GlobalVariableSet(RG_ST_PastClearedGV(),(double)g_RG_ST_ClearedBeforeKey);
 
    for(int n=ObjectsTotal(0,-1,-1)-1;n>=0;n--)
    {

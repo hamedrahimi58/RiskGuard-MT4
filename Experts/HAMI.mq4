@@ -1,6 +1,8 @@
 #property strict
 #property copyright   "HAMI"
+#property version     "1.00"
 #property description "HAMI - risk management and trade panel"
+#property description "Version 1.00 - Beta (final)"
 
 // Header logo (24-bit BMP, drawn on the header colour). Embedded in the EX4,
 // so no external file is needed. Source BMPs live in MQL4\\Include\\HAMI.
@@ -437,7 +439,12 @@ int RG_SendPendingSplit(int pendingType,double lot,double entry,double sl)
          first=t;
 
       if(t>0)
+      {
          g_RG_SplitLastTotal+=lots[i];
+
+         // HAMI10zF: remember the group of this ticket (survives a partial close).
+         RG_SplitRegSet(t,gid,levels[i]);
+      }
    }
 
    return(first);
@@ -614,6 +621,8 @@ bool RG_PanelBreakEvenTicket(int ticket)
       return(false);
    }
 
+   RG_SplitLinkNoteSL(ticket,newSL);
+
    return(true);
 }
 
@@ -627,6 +636,41 @@ bool RG_PanelBreakEvenTicket(int ticket)
 bool RG_PanelRiskFreeTicket(int ticket)
 {
    return(RG_ApplyManualRiskFree(ticket));
+}
+
+// HAMI10zC: BE / RF on a split position. With LINK ON every open part of the
+// same SET gets the move; `total` = parts, `done` = parts that accepted it.
+bool RG_PanelMoveLinked(int ticket,bool riskFree,int &done,int &total)
+{
+   int tk[];
+   int n=1;
+
+   ArrayResize(tk,1);
+   tk[0]=ticket;
+
+   if(RG_SplitLinkEnabled())
+      n=RG_SplitGroupOpenTickets(ticket,tk);
+
+   done=0;
+   total=n;
+
+   for(int i=0;i<n;i++)
+   {
+      bool ok=(riskFree ? RG_PanelRiskFreeTicket(tk[i]) : RG_PanelBreakEvenTicket(tk[i]));
+
+      if(ok)
+         done++;
+   }
+
+   return(done>0);
+}
+
+string RG_PanelPartsText(int done,int total)
+{
+   if(total<=1)
+      return("");
+
+   return(" ("+IntegerToString(done)+"/"+IntegerToString(total)+" parts)");
 }
 
 //====================================================
@@ -682,6 +726,9 @@ bool RG_IsFocusableEdit(string name)
       return(true);
 
    if(name==RG_GUI_KELLY_CAP)
+      return(true);
+
+   if(name==RG_GUI_RISK_VALUE)
       return(true);
 
    if(RG_ST_IsTimeObject(name,idx) || RG_ST_IsLabelObject(name,idx))
@@ -748,6 +795,15 @@ bool RG_ST_PanelEndEdit(string sparam)
 // Panel edit box finished: apply the value.
 bool RG_PanelEditEnded(string name)
 {
+   if(RG_GUI_RiskValueHandleEndEdit(name))
+   {
+      if(RG_RuntimePreviewActive())
+         RG_TV_ShowPreview(RG_RuntimePreviewDirection());
+
+      RG_MainStatus("Risk set");
+      return(true);
+   }
+
    if(RG_GUI_KellyCapHandleEndEdit(name))
       return(true);
 
@@ -815,6 +871,10 @@ void RG_FocusEdit(string name)
    if(RG_SPLITUI_IsLocked(name))
       return;
 
+   // The risk box is typeable in % and $ mode only (lot mode has no step either).
+   if(name==RG_GUI_RISK_VALUE && RG_RuntimeRiskMode()==RG_RISK_LOT)
+      return;
+
    if(g_RG_FocusEditName==name)
    {
       g_RG_FocusEditTick=GetTickCount();
@@ -876,8 +936,10 @@ bool RG_FocusEditKey(int key,string flags)
    {
       if(g_RG_FocusFresh)
          cur="";
-      else if(StringLen(cur)>0)
+      else if(StringLen(cur)>1)
          cur=StringSubstr(cur,0,StringLen(cur)-1);
+      else
+         cur="";
 
       g_RG_FocusFresh=false;
    }
@@ -1350,16 +1412,39 @@ void RG_CandleTimerUpdate()
 // INIT
 //====================================================
 
+int    g_RG_PerfCycles=0;   // timer cycles since OnInit (startup diagnosis)
+uint   g_RG_InitT0=0;
+uint   g_RG_InitMark=0;
+string g_RG_InitReport="";
+
+void RG_InitStage(string stage)
+{
+   uint nowTick=GetTickCount();
+   uint spent=nowTick-g_RG_InitMark;
+   g_RG_InitMark=nowTick;
+
+   if(spent>=30)
+      g_RG_InitReport+=" "+stage+"="+IntegerToString((int)spent)+"ms";
+}
+
 int OnInit()
 {
+   g_RG_InitT0=GetTickCount();
+   g_RG_InitMark=g_RG_InitT0;
+   g_RG_InitReport="";
+   g_RG_PerfCycles=0;
+
+   Print("HAMI version 1.00 (Beta final) started");
    // Recover user chart objects stranded non-selectable by an earlier build.
    RG_GUI_JournalRecoverUserChartObjects();
    RG_CaptureChartState();
    RG_CandleTimerUpdate();
 
    // Force a fresh read of current EA Inputs on every MT4 reinitialization.
+   RG_InitStage("chartstate");
    RG_RuntimeResetForInputs();
    RG_RuntimeInit();
+   RG_InitStage("runtime");
 
    // Auto Risk Free is panel-controlled. Preserve the user's ON/OFF choice
    // across chart/EA reinitialization; default to OFF only on first use.
@@ -1393,9 +1478,13 @@ int OnInit()
    // Closed-trade history markers are not controlled through
    // an MQL4 ChartSetInteger property.
 
+   RG_InitStage("preview-restore");
    RG_SpecialTimesInit();
+   RG_InitStage("specialtimes");
    RG_GUI_LoadToolsPreferences();
+   RG_InitStage("toolsprefs");
    RG_JournalInit();
+   RG_InitStage("journalinit");
 
    // Clear chart objects left by an older News/Session EA instance before
    // rebuilding the current panel and timeline visualization.
@@ -1413,6 +1502,7 @@ int OnInit()
       return(INIT_FAILED);
    }
 
+   RG_InitStage("createpanel");
    RG_StatusReady();
 
    // Simple private-license guard. The panel remains visible when locked,
@@ -1435,6 +1525,12 @@ int OnInit()
       RG_ProcessTradeVisualization();
 
    ChartRedraw();
+   RG_InitStage("finalupdate");
+
+   // Startup timing is logged only when the start is slow (>= 1.5 s).
+   if(GetTickCount()-g_RG_InitT0>=1500)
+      Print("HAMI PERF init total ",IntegerToString((int)(GetTickCount()-g_RG_InitT0))," ms (stages >= 30 ms):",g_RG_InitReport,
+            " | history orders=",IntegerToString(OrdersHistoryTotal()));
 
    return(INIT_SUCCEEDED);
 }
@@ -1494,13 +1590,59 @@ void OnDeinit(const int reason)
 // TIMER
 //====================================================
 
+//====================================================
+// PERFORMANCE DIAGNOSTICS
+// Logs a timer cycle that took >= 500 ms to the Experts tab together with the
+// stages that took >= 150 ms ("HAMI PERF ..."), at most once every 5 seconds.
+//====================================================
+
+uint   g_RG_PerfCycleStart=0;
+uint   g_RG_PerfMark=0;
+uint   g_RG_PerfLastPrint=0;
+string g_RG_PerfReport="";
+
+void RG_PerfBegin()
+{
+   g_RG_PerfCycles++;
+   g_RG_PerfCycleStart=GetTickCount();
+   g_RG_PerfMark=g_RG_PerfCycleStart;
+   g_RG_PerfReport="";
+}
+
+void RG_PerfStage(string stage)
+{
+   uint nowTick=GetTickCount();
+   uint spent=nowTick-g_RG_PerfMark;
+   g_RG_PerfMark=nowTick;
+
+   if(spent>=150)
+      g_RG_PerfReport+=" "+stage+"="+IntegerToString((int)spent)+"ms";
+}
+
+void RG_PerfEnd(string where)
+{
+   uint total=GetTickCount()-g_RG_PerfCycleStart;
+
+   if(total<500)
+      return;
+
+   if(g_RG_PerfLastPrint!=0 && GetTickCount()-g_RG_PerfLastPrint<5000)
+      return;
+
+   g_RG_PerfLastPrint=GetTickCount();
+   Print("HAMI PERF ",where," slow cycle ",IntegerToString((int)total)," ms:",g_RG_PerfReport);
+}
+
 void OnTimer()
 {
+   RG_PerfBegin();
+
    // Do not restore chart keyboard control from the timer immediately after
    // Backspace. MT4 may process its native chart shortcut after CHARTEVENT_KEYDOWN.
    // Keyboard control is restored on the next mouse interaction instead.
    RG_CandleTimerUpdate();
    RG_SpecialTimesUpdateThrottled();
+   RG_PerfStage("candle+specialtimes");
 
    if(!RG_LicenseIsValid())
    {
@@ -1511,14 +1653,21 @@ void OnTimer()
    }
 
    RG_RuntimeSyncInputDefaults();
+   RG_PerfStage("runtimesync");
    RG_NewsEngineUpdate();
+   RG_PerfStage("news");
    RG_GUI_UpdateSessionVisualization();
+   RG_PerfStage("sessions");
    RG_JournalUpdate();
+   RG_PerfStage("journal");
    RG_ProcessPositionManager();
+   RG_PerfStage("positionmanager");
 
    // Multi-TP engine + live position overlay.
    RG_ProcessSplitGroups();
+   RG_PerfStage("splitgroups");
    RG_GUI_JournalChecklistTimer();
+   RG_PerfStage("journalchecklist");
 
    // Safety: forget an edit focus that was never released.
    if(g_RG_FocusEditName!="" &&
@@ -1537,13 +1686,19 @@ void OnTimer()
          RG_EnableNativeTradeLevels();
    }
    RG_PanelGuard();
+   RG_PerfStage("panelguard");
 
    RG_UpdateGUI();
+   RG_PerfStage("updategui");
    RG_UpdateFooter();
+   RG_PerfStage("footer");
    RG_LicenseApplyStatus();
+   RG_PerfStage("license");
 
    // Only the selected frozen preview is drawn.
    RG_ProcessTradeVisualization();
+   RG_PerfStage("tradevisualization");
+   RG_PerfEnd("OnTimer");
 }
 
 //====================================================
@@ -1635,7 +1790,10 @@ bool RG_DoJournalExcelExport()
    g_RG_GUI_JournalReportFrom=fs;
    g_RG_GUI_JournalReportTo=ts;
    string outFile="";
+   g_RG_JournalLogDescriptionLookup=true;
    bool exported=RG_JournalExportRaw(fd,td,outFile);
+   g_RG_JournalLogDescriptionLookup=false;
+   Print("HAMI export done: rows=",g_RG_JournalExportRows," withDescription=",g_RG_JournalExportWithDescription," file=",outFile," ok=",exported);
    if(ObjectFind(0,RG_GUI_JV_REPORT_SUM)>=0)
    {
       if(exported)
@@ -1840,7 +1998,9 @@ void OnChartEvent(
          g_RG_GUI_JournalDescriptionEditFocused=true;
          ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_SELECTED,false);
          ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_SELECTABLE,false);
-         ChartSetInteger(0,CHART_KEYBOARD_CONTROL,true);
+         ChartSetInteger(0,CHART_KEYBOARD_CONTROL,false);
+         RG_GUI_JournalDescriptionRender();
+         ChartRedraw();
          return;
       }
    }
@@ -1855,6 +2015,11 @@ void OnChartEvent(
    {
       int k=(int)lparam;
 
+      // Space (and other keys) would open MT4's quick symbol search bar. Keep the
+      // chart's own keyboard shortcuts off while this editor owns the keyboard;
+      // the previous setting is restored when the popup closes.
+      ChartSetInteger(0,CHART_KEYBOARD_CONTROL,false);
+
       if(k==27) // ESC = cancel description edit
       {
          RG_GUI_DeleteJournalDescriptionPanel();
@@ -1866,10 +2031,9 @@ void OnChartEvent(
 
       if(k==13) // ENTER = newline; SAVE button commits the text
       {
-         if(StringLen(g_RG_GUI_JournalDescriptionBuffer)<240)
+         if(StringLen(g_RG_GUI_JournalDescriptionBuffer)<RG_GUI_DESCRIPTION_MAX)
             g_RG_GUI_JournalDescriptionBuffer += "\n";
-         if(ObjectFind(0,RG_GUI_JV_DESC_EDIT)>=0)
-            ObjectSetString(0,RG_GUI_JV_DESC_EDIT,OBJPROP_TEXT,g_RG_GUI_JournalDescriptionBuffer);
+         RG_GUI_JournalDescriptionRender();
          ChartRedraw();
          return;
       }
@@ -1877,27 +2041,31 @@ void OnChartEvent(
       if(k==8) // BACKSPACE
       {
          int n=StringLen(g_RG_GUI_JournalDescriptionBuffer);
-         if(n>0)
+         // StringSubstr(text,0,0) returns the WHOLE text in MQL4 (length 0 = "to the
+         // end"), so the last remaining character was never removed.
+         if(n<=1)
+            g_RG_GUI_JournalDescriptionBuffer="";
+         else
             g_RG_GUI_JournalDescriptionBuffer=StringSubstr(g_RG_GUI_JournalDescriptionBuffer,0,n-1);
-         if(ObjectFind(0,RG_GUI_JV_DESC_EDIT)>=0)
-            ObjectSetString(0,RG_GUI_JV_DESC_EDIT,OBJPROP_TEXT,g_RG_GUI_JournalDescriptionBuffer);
+         RG_GUI_JournalDescriptionRender();
+         ChartRedraw();
          return;
       }
 
       if(k==46) // DELETE = delete the current description text
       {
          g_RG_GUI_JournalDescriptionBuffer="";
-         if(ObjectFind(0,RG_GUI_JV_DESC_EDIT)>=0)
-            ObjectSetString(0,RG_GUI_JV_DESC_EDIT,OBJPROP_TEXT,"");
+         RG_GUI_JournalDescriptionRender();
+         ChartRedraw();
          return;
       }
 
       string ch=RG_GUI_JournalDescriptionKeyText(k,sparam);
-      if(ch!="" && StringLen(g_RG_GUI_JournalDescriptionBuffer)<240)
+      if(ch!="" && StringLen(g_RG_GUI_JournalDescriptionBuffer)<RG_GUI_DESCRIPTION_MAX)
       {
          g_RG_GUI_JournalDescriptionBuffer+=ch;
-         if(ObjectFind(0,RG_GUI_JV_DESC_EDIT)>=0)
-            ObjectSetString(0,RG_GUI_JV_DESC_EDIT,OBJPROP_TEXT,g_RG_GUI_JournalDescriptionBuffer);
+         RG_GUI_JournalDescriptionRender();
+         ChartRedraw();
          return;
       }
 
@@ -2004,7 +2172,8 @@ void OnChartEvent(
    //=================================================
    if(id==CHARTEVENT_OBJECT_ENDEDIT && sparam==RG_GUI_JV_DESC_EDIT)
    {
-      g_RG_GUI_JournalDescriptionBuffer=ObjectGetString(0,sparam,OBJPROP_TEXT);
+      // HAMI10i: the box only SHOWS the end of the text; the buffer is the
+      // single source of truth. Never read the box text back.
       return;
    }
 
@@ -2087,19 +2256,23 @@ void OnChartEvent(
 
    if(id==CHARTEVENT_OBJECT_CLICK)
    {
-      if(sparam==RG_GUI_JV_DESC_EDIT)
+      // HAMI10n: a click on one of the text lines counts as a click on the box.
+      bool descBoxClick=(sparam==RG_GUI_JV_DESC_EDIT ||
+                         (g_RG_GUI_JournalDescriptionOpen && StringFind(sparam,RG_GUI_JV_DESC_EDIT+"_L")==0));
+
+      if(descBoxClick)
       {
          // FIX12: clicking the Description field gives it logical keyboard
          // focus. The object itself stays read-only; OnChartEvent owns the
          // actual text changes.
          g_RG_GUI_JournalDescriptionEditFocused=true;
-         ObjectSetInteger(0,sparam,OBJPROP_READONLY,false);
+         RG_GUI_JournalDescriptionRender();
+         ChartRedraw();
          // Keep native OBJ_EDIT from stealing keyboard focus; our custom
          // CHARTEVENT_KEYDOWN handler owns the text buffer.
-         ObjectSetInteger(0,sparam,OBJPROP_SELECTABLE,false);
-         ObjectSetInteger(0,sparam,OBJPROP_SELECTED,false);
-         ObjectSetInteger(0,sparam,OBJPROP_ZORDER,65000);
-         ChartSetInteger(0,CHART_KEYBOARD_CONTROL,true);
+         ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_SELECTABLE,false);
+         ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_SELECTED,false);
+         ChartSetInteger(0,CHART_KEYBOARD_CONTROL,false);
          return;
       }
 
@@ -2471,6 +2644,14 @@ void OnChartEvent(
          RG_GUI_ToggleSpecialTimes();
          return;
       }
+      // ALL ON / ALL OFF = master switch of every Special Times line
+      if(sparam==RG_GUI_ST_MasterName())
+      {
+         RG_SpecialTimesSetMaster(!RG_SpecialTimesMasterOn());
+         RG_GUI_UpdateToolsPanel();
+         ChartRedraw();
+         return;
+      }
       //=================================================
       // NEWS CONTROLS
       //=================================================
@@ -2558,6 +2739,20 @@ void OnChartEvent(
          RG_GUI_TogglePanel();
          return;
       }
+
+      // LINK = stop-loss moves of a split position apply to all its parts
+      if(sparam==RG_GUI_LINK_BTN)
+      {
+         RG_SplitSetLinkEnabled(!RG_SplitLinkEnabled());
+         RG_GUI_UpdateLinkButton();
+         RG_MainStatus(RG_SplitLinkEnabled() ? "LINK ON - SL moves apply to all parts" : "LINK OFF - each part alone");
+         ChartRedraw();
+         return;
+      }
+
+      // RULES card (TOOLS tab): profiles, auto RF distance, TP1 / TP2 actions
+      if(RG_GUI_HandleRulesClick(sparam))
+         return;
 
       // ZONES = live zones of open positions on / off
       if(sparam==RG_GUI_LVZ_BTN)
@@ -2760,15 +2955,36 @@ void OnChartEvent(
             return;
          }
 
+         // HAMI10zM: Journal ON + BEFORE entry = no trade until the Entry
+         // Journal Checklist is filled in; the checklist is opened to show it.
+         string jMissing=RG_JournalChecklistMissing();
+
+         if(jMissing!="")
+         {
+            g_RG_JournalForceOpen=true;
+            RG_GUI_JournalChecklistRebuild();
+            RG_MainStatus("SET blocked: fill the Entry Journal Checklist ("+jMissing+")");
+            return;
+         }
+
          RG_MainStatus("SET: validating...");
+
+         // HAMI10zL: SET timing (logged only when the SET is slow).
+         uint setT0=GetTickCount();
+         uint setSendMs=0;
+         RG_PerfResetSet();
 
          if(!RG_GUI_ApplySettings())
          {
-            RG_MainStatus("SET failed: check Preview / Risk / ATR");
+            if(g_RG_MinLotNotAllowed)
+               RG_MainStatus("SET blocked: NOT ALLOWED - "+RG_GUI_NotAllowedReason());
+            else
+               RG_MainStatus("SET failed: check Preview / Risk / ATR");
             return;
          }
 
          int ticket=-1;
+         uint setValMs=GetTickCount()-setT0;
 
          if(g_RG_PendingPreview &&
             g_RG_PendingDirection==direction)
@@ -2795,7 +3011,10 @@ void OnChartEvent(
 
             if(lot<=0.0)
             {
-               RG_MainStatus("Pending SET failed: invalid allowed lot");
+               if(g_RG_MinLotNotAllowed)
+                  RG_MainStatus("SET blocked: NOT ALLOWED - "+RG_GUI_NotAllowedReason());
+               else
+                  RG_MainStatus("Pending SET failed: invalid allowed lot");
                RG_TV_ShowPreview(direction);
                return;
             }
@@ -2808,12 +3027,16 @@ void OnChartEvent(
 
             // One pending order per TP (a single one when the volume cannot
             // be divided or only one TP exists).
+            uint pendT0=GetTickCount();
+
             ticket=RG_SendPendingSplit(
                pendingType,
                lot,
                entry,
                sl
             );
+
+            setSendMs=GetTickCount()-pendT0;
 
             if(ticket>0)
             {
@@ -2859,7 +3082,11 @@ void OnChartEvent(
             else
                RG_MainStatus("SET: Sending SELL...");
 
+            uint mktT0=GetTickCount();
+
             ticket=RG_SendMarketSplit(direction);
+
+            setSendMs=GetTickCount()-mktT0;
 
             if(ticket>0)
             {
@@ -2905,6 +3132,19 @@ void OnChartEvent(
             RG_UpdateFooter();
          }
 
+         if(ticket>0)
+            g_RG_JournalForceOpen=false;
+
+         uint setTotalMs=GetTickCount()-setT0;
+
+         if(setTotalMs>=700)
+            Print("HAMI PERF SET total ",IntegerToString((int)setTotalMs)," ms: validate=",IntegerToString((int)setValMs),
+                  " send+protect=",IntegerToString((int)setSendMs),
+                  " (orderSend=",IntegerToString((int)g_RG_PerfSendMs),
+                  " wait=",IntegerToString((int)g_RG_PerfWaitMs),
+                  " protect=",IntegerToString((int)g_RG_PerfProtectMs),
+                  ") panel+journal=",IntegerToString((int)(setTotalMs-setValMs-setSendMs)));
+
          return;
       }
 
@@ -2929,9 +3169,11 @@ void OnChartEvent(
 
          if(ticket>0)
          {
-            if(RG_PanelBreakEvenTicket(ticket))
+            int beDone=0,beTotal=0;
+
+            if(RG_PanelMoveLinked(ticket,false,beDone,beTotal))
                RG_MainStatus(
-                  "BE applied"
+                  "BE applied"+RG_PanelPartsText(beDone,beTotal)
                );
             else
                RG_MainStatus(
@@ -2956,9 +3198,11 @@ void OnChartEvent(
 
          if(ticket>0)
          {
-            if(RG_PanelRiskFreeTicket(ticket))
+            int rfDone=0,rfTotal=0;
+
+            if(RG_PanelMoveLinked(ticket,true,rfDone,rfTotal))
                RG_MainStatus(
-                  "RF applied"
+                  "RF applied"+RG_PanelPartsText(rfDone,rfTotal)
                );
             else
                RG_MainStatus(
@@ -3039,11 +3283,16 @@ void OnChartEvent(
             {
                if(RG_CancelPendingOrder(ticket))
                   RG_MainStatus(
-                     "Pending order cancelled"
+                     (g_RG_LastCancelTotal>1 ?
+                      "Pending order cancelled ("+IntegerToString(g_RG_LastCancelTotal)+" parts)" :
+                      "Pending order cancelled")
                   );
                else
                   RG_MainStatus(
-                     "Cancel failed"
+                     (g_RG_LastCancelTotal>1 ?
+                      "Cancelled "+IntegerToString(g_RG_LastCancelDone)+" of "+
+                      IntegerToString(g_RG_LastCancelTotal)+" parts - click again for the rest" :
+                      "Cancel failed")
                   );
             }
             else
@@ -3111,8 +3360,18 @@ void OnChartEvent(
          {
             if(RG_TrailingIsEnabled(ticket))
             {
-               RG_SetTrailingEnabled(ticket,false);
-               RG_MainStatus("Trailing OFF");
+               int trOff[];
+               int trN=1;
+               ArrayResize(trOff,1);
+               trOff[0]=ticket;
+
+               if(RG_SplitLinkEnabled())
+                  trN=RG_SplitGroupOpenTickets(ticket,trOff);
+
+               for(int tri=0;tri<trN;tri++)
+                  RG_SetTrailingEnabled(trOff[tri],false);
+
+               RG_MainStatus("Trailing OFF"+RG_PanelPartsText(trN,trN));
             }
             else
             {

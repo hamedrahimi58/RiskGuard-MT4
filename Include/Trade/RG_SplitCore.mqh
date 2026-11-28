@@ -39,7 +39,7 @@ double g_RG_SplitLastTotal=0.0;
 //   parts  : 1 = no split (one order, TP1)   2 = TP1+TP2   3 = TP1+TP2+TP3
 //   share  : volume % of the TP1 order and of the TP2 order
 //            (the farthest TP order always receives the rest)
-// Stored per account; the EA inputs are the first-run defaults.
+// parts and shares: per account AND symbol. EA inputs = first-run defaults.
 //====================================================
 
 string RG_SplitKey(string name)
@@ -47,13 +47,43 @@ string RG_SplitKey(string name)
    return("RG_SPLIT_"+name+"_"+IntegerToString(AccountNumber()));
 }
 
+// HAMI10zI: the NUMBER OF PARTS and the volume SHARES are kept PER SYMBOL (a trader
+// may use 3 parts on USDJPY, 1 on XAUUSD, 2 on NQ100). GlobalVariable names are limited to 63
+// characters, so a very long symbol name is cut to fit.
+string RG_SplitSymKey(string name)
+{
+   string base=RG_SplitKey(name)+"_";
+   string sym=Symbol();
+   int room=63-StringLen(base);
+
+   if(room<1) room=1;
+
+   if(StringLen(sym)>room)
+      sym=StringSubstr(sym,0,room);
+
+   return(base+sym);
+}
+
+// Value of this symbol; a symbol that has none yet starts from the old
+// account-wide value (upgrade), otherwise from `def`.
+double RG_SplitReadValue(string name,double def)
+{
+   string ks=RG_SplitSymKey(name);
+
+   if(GlobalVariableCheck(ks))
+      return(GlobalVariableGet(ks));
+
+   string kl=RG_SplitKey(name);
+
+   if(GlobalVariableCheck(kl))
+      return(GlobalVariableGet(kl));
+
+   return(def);
+}
+
 int RG_SplitPartsValue()
 {
-   int v=3;
-   string k=RG_SplitKey("PARTS");
-
-   if(GlobalVariableCheck(k))
-      v=(int)MathRound(GlobalVariableGet(k));
+   int v=(int)MathRound(RG_SplitReadValue("PARTS",3.0));
 
    if(v<1) v=1;
    if(v>3) v=3;
@@ -66,16 +96,13 @@ void RG_SplitSetParts(int v)
    if(v<1) v=1;
    if(v>3) v=3;
 
-   GlobalVariableSet(RG_SplitKey("PARTS"),(double)v);
+   GlobalVariableSet(RG_SplitSymKey("PARTS"),(double)v);
 }
 
 int RG_SplitPctValue(int level)
 {
-   int v=RG_RuntimeDefaultTPClose(level);
-   string k=RG_SplitKey("P"+IntegerToString(level));
-
-   if(GlobalVariableCheck(k))
-      v=(int)MathRound(GlobalVariableGet(k));
+   // HAMI10zK: the volume shares follow the number of parts: per symbol too.
+   int v=(int)MathRound(RG_SplitReadValue("P"+IntegerToString(level),(double)RG_RuntimeDefaultTPClose(level)));
 
    if(v<0) v=0;
    if(v>100) v=100;
@@ -91,7 +118,7 @@ void RG_SplitSetPct(int level,int v)
    if(v<0) v=0;
    if(v>100) v=100;
 
-   GlobalVariableSet(RG_SplitKey("P"+IntegerToString(level)),(double)v);
+   GlobalVariableSet(RG_SplitSymKey("P"+IntegerToString(level)),(double)v);
 }
 
 // Make the Preview follow the split settings: TP levels beyond 'parts' are
@@ -160,7 +187,20 @@ void RG_SplitApplyToPreview()
 }
 
 // "RG G123456 T2"  ->  group 123456, level 2
-bool RG_SplitParse(string comment,int &gid,int &level)
+// Ticket number after "from #" / "to #" in a comment ("from #123" is written by
+// MT4 on the remainder of a partially closed order, "to #456" on the closed part).
+int RG_SplitLinkedTicket(string comment,bool from)
+{
+   string tag=(from ? "from #" : "to #");
+   int p=StringFind(comment,tag,0);
+
+   if(p<0)
+      return(0);
+
+   return((int)StringToInteger(StringSubstr(comment,p+StringLen(tag),12)));
+}
+
+bool RG_SplitParseDirect(string comment,int &gid,int &level)
 {
    gid=0;
    level=0;
@@ -179,6 +219,123 @@ bool RG_SplitParse(string comment,int &gid,int &level)
    level=(int)StringToInteger(StringSubstr(comment,q+2,1));
 
    return(gid>0 && level>=1 && level<=3);
+}
+
+// HAMI10zF: TICKET REGISTRY.
+// MT4 rewrites the comment of a partially closed order: the closed part gets
+// "to #<new ticket>" and the remainder "from #<old ticket>" - the SET tag
+// "RG G<id> T<n>" is lost on BOTH. So the tag can no longer be found by
+// following comments. Every order opened by a split SET is therefore also
+// stored here (ticket -> group*10+level, GlobalVariable, account-wide), and
+// the remainder of a partial close inherits the entry of its parent.
+string RG_SplitRegKey(int ticket)
+{
+   return("RG_STK_"+IntegerToString(AccountNumber())+"_"+IntegerToString(ticket));
+}
+
+void RG_SplitRegSet(int ticket,int gid,int level)
+{
+   if(ticket<=0 || gid<=0 || level<1 || level>3)
+      return;
+
+   GlobalVariableSet(RG_SplitRegKey(ticket),(double)gid*10.0+(double)level);
+}
+
+bool RG_SplitRegGet(int ticket,int &gid,int &level)
+{
+   gid=0;
+   level=0;
+
+   if(ticket<=0)
+      return(false);
+
+   string key=RG_SplitRegKey(ticket);
+
+   if(!GlobalVariableCheck(key))
+      return(false);
+
+   int v=(int)MathRound(GlobalVariableGet(key));
+
+   gid=v/10;
+   level=v%10;
+
+   if(gid>0 && level>=1 && level<=3)
+      return(true);
+
+   gid=0;
+   level=0;
+
+   return(false);
+}
+
+// The group of an order is found by (1) the SET tag in its comment,
+// (2) the registry entry of the order itself (closed part "to #..."),
+// (3) the registry entry of its parent ("from #...") or the old comment chain.
+// Must be called with the order selected whose comment is `comment` (every
+// caller does); the selected order is restored afterwards.
+bool RG_SplitParse(string comment,int &gid,int &level)
+{
+   if(RG_SplitParseDirect(comment,gid,level))
+      return(true);
+
+   bool hasTo=(StringFind(comment,"to #",0)>=0);
+   int link=RG_SplitLinkedTicket(comment,true);
+
+   if(!hasTo && link<=0)
+      return(false);
+
+   int cur=OrderTicket();
+   bool own=(cur>0 && OrderComment()==comment);
+
+   if(own && RG_SplitRegGet(cur,gid,level))
+      return(true);
+
+   if(link<=0)
+   {
+      gid=0;
+      level=0;
+      return(false);
+   }
+
+   bool found=false;
+
+   for(int hop=0;hop<8 && link>0;hop++)
+   {
+      if(RG_SplitRegGet(link,gid,level))
+      {
+         found=true;
+         break;
+      }
+
+      if(!OrderSelect(link,SELECT_BY_TICKET))
+         break;
+
+      string c2=OrderComment();
+
+      if(RG_SplitParseDirect(c2,gid,level))
+      {
+         found=true;
+         break;
+      }
+
+      link=RG_SplitLinkedTicket(c2,true);
+   }
+
+   if(cur>0)
+      OrderSelect(cur,SELECT_BY_TICKET);
+
+   if(!found)
+   {
+      gid=0;
+      level=0;
+      return(false);
+   }
+
+   // Remember the remainder too, so a second partial close still resolves.
+   if(own && !GlobalVariableCheck(RG_SplitRegKey(cur)))
+      RG_SplitRegSet(cur,gid,level);
+
+   return(true);
 }
 
 int RG_SplitNewGroupId()
@@ -293,6 +450,83 @@ bool RG_SplitCountsNew(string comment)
    }
 
    return(true);
+}
+
+//====================================================
+// HAMI10zC: LINK of the parts of one split position.
+// ON  = a stop-loss move made on the PANEL (BE / RF / TR) on one part is
+//       applied to every open part of the same SET (same "RG G<id>").
+// OFF = each part is managed alone. Default ON.
+//====================================================
+string RG_SplitLinkKey()
+{
+   // HAMI10zJ: one LINK switch for the whole account (was per chart).
+   return("RG_SPLIT_LINK_"+IntegerToString(AccountNumber()));
+}
+
+bool RG_SplitLinkEnabled()
+{
+   string key=RG_SplitLinkKey();
+
+   if(GlobalVariableCheck(key))
+      return(GlobalVariableGet(key)>0.5);
+
+   return(true);
+}
+
+void RG_SplitSetLinkEnabled(bool on)
+{
+   GlobalVariableSet(RG_SplitLinkKey(),on ? 1.0 : 0.0);
+}
+
+// Open market orders of the same split group as `ticket` (including itself).
+// A ticket that is not part of a split gives just itself.
+int RG_SplitGroupOpenTickets(int ticket,int &tickets[])
+{
+   ArrayResize(tickets,0);
+
+   if(ticket<=0)
+      return(0);
+
+   ArrayResize(tickets,1);
+   tickets[0]=ticket;
+
+   if(!OrderSelect(ticket,SELECT_BY_TICKET,MODE_TRADES))
+      return(1);
+
+   int gid=0,lvl=0;
+   string sym=OrderSymbol();
+
+   if(!RG_SplitParse(OrderComment(),gid,lvl))
+      return(1);
+
+   for(int i=0;i<OrdersTotal();i++)
+   {
+      if(!OrderSelect(i,SELECT_BY_POS,MODE_TRADES))
+         continue;
+
+      int ot=OrderType();
+
+      if(ot!=OP_BUY && ot!=OP_SELL)
+         continue;
+
+      if(OrderTicket()==ticket || OrderSymbol()!=sym)
+         continue;
+
+      int g2=0,l2=0;
+
+      if(!RG_SplitParse(OrderComment(),g2,l2) || g2!=gid)
+         continue;
+
+      int n=ArraySize(tickets);
+      ArrayResize(tickets,n+1);
+      tickets[n]=OrderTicket();
+   }
+
+   // The loop changed the selected order.
+   OrderSelect(ticket,SELECT_BY_TICKET,MODE_TRADES);
+
+   return(ArraySize(tickets));
 }
 
 #endif

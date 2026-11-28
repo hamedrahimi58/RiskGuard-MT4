@@ -22,9 +22,15 @@ void RG_GUI_UpdateSplitControls();
 #import "user32.dll"
 short GetAsyncKeyState(int vKey);
 int   GetKeyboardState(uchar &lpKeyState[]);
-long  GetKeyboardLayout(uint idThread);
-uint  MapVirtualKeyExW(uint uCode,uint uMapType,long dwhkl);
-int   ToUnicodeEx(uint wVirtKey,uint wScanCode,uchar &lpKeyState[],ushort &pwszBuff[],int cchBuff,uint wFlags,long dwhkl);
+uint  MapVirtualKeyW(uint uCode,uint uMapType);
+int   ToUnicode(uint wVirtKey,uint wScanCode,uchar &lpKeyState[],ushort &pwszBuff[],int cchBuff,uint wFlags);
+// HAMI10zE: keyboard layout of the window the trader is typing in. Handles are
+// declared `int` (an HKL / HWND only uses 32 significant bits), so the call is
+// correct in 32- and 64-bit MT4 (the 64-bit `long` version broke 32-bit MT4 in 10j).
+int   GetForegroundWindow();
+uint  GetWindowThreadProcessId(int hWnd,uint &lpdwProcessId);
+int   GetKeyboardLayout(uint idThread);
+int   ToUnicodeEx(uint wVirtKey,uint wScanCode,uchar &lpKeyState[],ushort &pwszBuff[],int cchBuff,uint wFlags,int dwhkl);
 #import
 
 //====================================================
@@ -68,6 +74,25 @@ int   ToUnicodeEx(uint wVirtKey,uint wScanCode,uchar &lpKeyState[],ushort &pwszB
 #define RG_GUI_AUTO_RF         RG_PREFIX+"AUTO_RF"
 #define RG_GUI_LVZ_BTN         RG_PREFIX+"LVZ_BTN"
 #define RG_GUI_LVZ_W           RG_GUI_S(86)
+#define RG_GUI_LINK_BTN        RG_GUI_TOOLS_PREFIX+"LINK_BTN"
+#define RG_GUI_LINK_LABEL      RG_GUI_TOOLS_PREFIX+"SPLIT_LABEL"
+
+// HAMI10zM: RULES card of the TOOLS tab (per symbol)
+#define RG_GUI_RULE_PREFIX     RG_GUI_TOOLS_PREFIX+"RULE_"
+#define RG_GUI_RULE_TITLE      RG_GUI_RULE_PREFIX+"TITLE"
+#define RG_GUI_RULE_PROF1      RG_GUI_RULE_PREFIX+"PROF1"
+#define RG_GUI_RULE_PROF2      RG_GUI_RULE_PREFIX+"PROF2"
+#define RG_GUI_RULE_PROF3      RG_GUI_RULE_PREFIX+"PROF3"
+#define RG_GUI_RULE_RF_L       RG_GUI_RULE_PREFIX+"RF_L"
+#define RG_GUI_RULE_RF_M       RG_GUI_RULE_PREFIX+"RF_M"
+#define RG_GUI_RULE_RF_V       RG_GUI_RULE_PREFIX+"RF_V"
+#define RG_GUI_RULE_RF_P       RG_GUI_RULE_PREFIX+"RF_P"
+#define RG_GUI_RULE_A1_L       RG_GUI_RULE_PREFIX+"A1_L"
+#define RG_GUI_RULE_A1         RG_GUI_RULE_PREFIX+"A1"
+#define RG_GUI_RULE_T1         RG_GUI_RULE_PREFIX+"T1"
+#define RG_GUI_RULE_A2_L       RG_GUI_RULE_PREFIX+"A2_L"
+#define RG_GUI_RULE_A2         RG_GUI_RULE_PREFIX+"A2"
+#define RG_GUI_RULE_T2         RG_GUI_RULE_PREFIX+"T2"
 #define RG_GUI_KELLY_CAP       RG_PREFIX+"JKELLY_CAP"
 #define RG_GUI_KELLY_LBL       RG_PREFIX+"JKELLY_LBL"
 #define RG_GUI_TRADE_TAB       RG_PREFIX+"TRADE_TAB"
@@ -128,6 +153,16 @@ RG_NewsEvent g_RG_NewsEvents[RG_NEWS_MAX_EVENTS];
 int g_RG_NewsEventCount=0;
 datetime g_RG_NewsLastFetch=0;
 datetime g_RG_NewsLastAttempt=0;
+
+// The news feed is shared by every chart/EA of this terminal: one chart
+// downloads it, the others read the cached copy (common Files folder).
+#define RG_NEWS_CACHE_FILE "HAMI_news_cache.json"
+#define RG_NEWS_CACHE_TMP  "HAMI_news_cache.tmp"
+#define RG_NEWS_GV_STAMP   "RG_NEWS_CACHE_STAMP"   // PC time of the last good download
+#define RG_NEWS_GV_LOCK    "RG_NEWS_FETCH_LOCK"    // PC time of the last attempt (any chart)
+#define RG_NEWS_GV_FAILS   "RG_NEWS_FETCH_FAILS"   // consecutive failed downloads (back-off)
+#define RG_NEWS_FETCH_GAP  45                      // seconds between attempts, all charts together
+datetime g_RG_NewsCacheStamp=0;                    // stamp of the data this chart holds
 string g_RG_NewsRawJson="";
 int g_RG_NewsAppliedCurrency=-1;
 int g_RG_NewsAppliedImpact=-1;
@@ -155,9 +190,31 @@ bool g_RG_GUI_SessionsFutureEnabled=true;
 int  g_RG_GUI_SessionsFuture=3;
 bool g_RG_GUI_SessionsLabels=true;
 bool g_RG_GUI_SessionsOpen=true;
+bool g_RG_GUI_RulesOpen=true;      // HAMI10zN: RULES card can be folded (saves height)
 int  g_RG_GUI_SessionsLastMinute=-1;
 
 //====================================================
+// TOOLS / SPLIT MANAGEMENT block height (one row, top of the TOOLS tab)
+// Height of the SPLIT MANAGEMENT area: LINK row + RULES card (HAMI10zM).
+int RG_GUI_ToolsRulesH()
+{
+   return(g_RG_GUI_RulesOpen ? RG_GUI_S(176) : RG_GUI_S(36));
+}
+
+// HAMI10zQ: height of the MARKET SESSIONS block. The grey info line under the
+// 3 button rows used to sit at +142 px while the next section (SPECIAL TIMES)
+// starts at +130 px, so its tail showed between SPECIAL TIMES and ALL ON.
+// Open block is now 160 px: rows end at +134, info line at +138..+148.
+int RG_GUI_SessionsBodyH()
+{
+   return(g_RG_GUI_SessionsOpen ? RG_GUI_S(160) : RG_GUI_S(44));
+}
+
+int RG_GUI_ToolsSplitH()
+{
+   return(RG_GUI_S(50)+RG_GUI_ToolsRulesH());
+}
+
 // TOOLS UI PERSISTENCE
 // User selections in Tools are terminal/account preferences,
 // not temporary runtime values.
@@ -188,6 +245,7 @@ void RG_GUI_SaveToolsPreferences()
    GlobalVariableSet(RG_GUI_PrefKey("SESS_FUTURE"),(double)g_RG_GUI_SessionsFuture);
    GlobalVariableSet(RG_GUI_PrefKey("SESS_LABELS"),g_RG_GUI_SessionsLabels?1.0:0.0);
    GlobalVariableSet(RG_GUI_PrefKey("SESS_OPEN"),g_RG_GUI_SessionsOpen?1.0:0.0);
+   GlobalVariableSet(RG_GUI_PrefKey("RULES_OPEN"),g_RG_GUI_RulesOpen?1.0:0.0);
 }
 
 void RG_GUI_LoadToolsPreferences()
@@ -223,6 +281,8 @@ void RG_GUI_LoadToolsPreferences()
    if(GlobalVariableCheck(k)) g_RG_GUI_SessionsLabels=(GlobalVariableGet(k)>0.5);
    k=RG_GUI_PrefKey("SESS_OPEN");
    if(GlobalVariableCheck(k)) g_RG_GUI_SessionsOpen=(GlobalVariableGet(k)>0.5);
+   k=RG_GUI_PrefKey("RULES_OPEN");
+   if(GlobalVariableCheck(k)) g_RG_GUI_RulesOpen=(GlobalVariableGet(k)>0.5);
 }
 
 struct RGSessionOccurrence
@@ -864,9 +924,11 @@ datetime RG_NewsParseISO(string iso)
       sourceOffset=sign*(oh*3600+om*60);
    }
 
-   // TimeCurrent() is broker/server time. TimeGMT() is UTC according to
-   // the terminal. Their difference is the broker server UTC offset.
-   int brokerOffset=(int)(TimeCurrent()-TimeGMT());
+   // Broker server UTC offset in WHOLE hours (shared with the session code and
+   // safe on weekends). The raw TimeCurrent()-TimeGMT() difference carries
+   // seconds of tick / PC-clock skew that is different on every symbol chart;
+   // it shifted the same event by one minute between charts (18:59 vs 19:00).
+   int brokerOffset=RG_GUI_GetSessionBrokerOffset()*3600;
 
    // source local -> UTC -> broker server time
    return(wall-sourceOffset+brokerOffset);
@@ -971,8 +1033,83 @@ void RG_NewsApplyFilters()
    g_RG_NewsLastDayKey=RG_NewsDayKey(now);
 }
 
+// Writes the raw feed to the shared cache (temp file + move, so a reader never
+// sees a half-written file).
+void RG_NewsSaveCache(char &raw[])
+{
+   int h=FileOpen(RG_NEWS_CACHE_TMP,FILE_WRITE|FILE_BIN|FILE_COMMON);
+   if(h==INVALID_HANDLE) return;
+   FileWriteArray(h,raw);
+   FileClose(h);
+   FileMove(RG_NEWS_CACHE_TMP,FILE_COMMON,RG_NEWS_CACHE_FILE,FILE_COMMON|FILE_REWRITE);
+}
+
+// Loads the shared cache into this chart. Returns true when news was applied.
+bool RG_NewsLoadCache()
+{
+   if(!FileIsExist(RG_NEWS_CACHE_FILE,FILE_COMMON)) return(false);
+
+   int h=FileOpen(RG_NEWS_CACHE_FILE,FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ);
+   if(h==INVALID_HANDLE) return(false);
+
+   int sz=(int)FileSize(h);
+   if(sz<20) { FileClose(h); return(false); }
+
+   char buf[];
+   ArrayResize(buf,sz);
+   int got=(int)FileReadArray(h,buf,0,sz);
+   FileClose(h);
+   if(got<20) return(false);
+
+   string json=CharArrayToString(buf,0,got,CP_UTF8);
+
+   // A complete feed ends with ']' (ignore trailing white space).
+   int len=StringLen(json);
+   while(len>0)
+   {
+      int lastCh=StringGetChar(json,len-1);
+      if(lastCh==' ' || lastCh==9 || lastCh==10 || lastCh==13) len--;
+      else break;
+   }
+   if(len<20 || StringGetChar(json,len-1)!=']') return(false);
+
+   g_RG_NewsRawJson=json;
+   RG_NewsApplyFilters();
+   g_RG_NewsAppliedCurrency=g_RG_GUI_NewsCurrencyMode;
+   g_RG_NewsAppliedImpact=g_RG_GUI_NewsImpactMode;
+   return(true);
+}
+
 bool RG_NewsFetch()
 {
+   // Only one chart at a time may download, and not more often than
+   // RG_NEWS_FETCH_GAP seconds in total (the feed rejects bursts of requests,
+   // which is what happens when several charts start together).
+   datetime nowLocal=TimeLocal();
+
+   // WebRequest() blocks the whole terminal until it finishes. While an order is
+   // open, keep using the cached feed as long as it is younger than a day.
+   if(OrdersTotal()>0 && GlobalVariableCheck(RG_NEWS_GV_STAMP))
+   {
+      double lastGood=GlobalVariableGet(RG_NEWS_GV_STAMP);
+      if(lastGood>0.0 && (double)nowLocal-lastGood<86400.0) return(false);
+   }
+
+   // Back-off after failures: 45 s, 90 s, 3 min ... up to 30 min between tries.
+   double gap=RG_NEWS_FETCH_GAP;
+   int fails=(GlobalVariableCheck(RG_NEWS_GV_FAILS) ? (int)GlobalVariableGet(RG_NEWS_GV_FAILS) : 0);
+   for(int f=0;f<fails && f<6;f++) gap*=2.0;
+   if(gap>1800.0) gap=1800.0;
+
+   if(GlobalVariableCheck(RG_NEWS_GV_LOCK))
+   {
+      double lk=GlobalVariableGet(RG_NEWS_GV_LOCK);
+      if((double)nowLocal-lk<gap) return(false);
+      if(!GlobalVariableSetOnCondition(RG_NEWS_GV_LOCK,(double)nowLocal,lk)) return(false);
+   }
+   else
+      GlobalVariableSet(RG_NEWS_GV_LOCK,(double)nowLocal);
+
    char data[];
    char result[];
    string headers="";
@@ -980,16 +1117,35 @@ bool RG_NewsFetch()
    ResetLastError();
    g_RG_NewsLastAttempt=TimeCurrent();
 
-   int code=WebRequest("GET",RG_NEWS_FF_URL,headers,1500,data,result,resultHeaders);
+   uint reqStart=GetTickCount();
+   int code=WebRequest("GET",RG_NEWS_FF_URL,headers,2000,data,result,resultHeaders);
+   uint reqMs=GetTickCount()-reqStart;
+   if(code!=200 || reqMs>1500)
+      Print("HAMI news: WebRequest code=",code," error=",GetLastError()," time=",IntegerToString((int)reqMs)," ms");
+
    if(code!=200)
+   {
+      GlobalVariableSet(RG_NEWS_GV_FAILS,(double)(fails+1));
+      // Rate limited: make every chart wait about two minutes.
+      if(code==429)
+         GlobalVariableSet(RG_NEWS_GV_LOCK,(double)TimeLocal()+90.0);
       return(false);
+   }
 
    string json=CharArrayToString(result,0,-1,CP_UTF8);
    if(StringLen(json)<20)
+   {
+      GlobalVariableSet(RG_NEWS_GV_FAILS,(double)(fails+1));
       return(false);
+   }
+
+   GlobalVariableSet(RG_NEWS_GV_FAILS,0.0);
 
    g_RG_NewsRawJson=json;
    g_RG_NewsLastFetch=TimeCurrent();
+   RG_NewsSaveCache(result);
+   g_RG_NewsCacheStamp=TimeLocal();
+   GlobalVariableSet(RG_NEWS_GV_STAMP,(double)g_RG_NewsCacheStamp);
    RG_NewsApplyFilters();
    g_RG_NewsAppliedCurrency=g_RG_GUI_NewsCurrencyMode;
    g_RG_NewsAppliedImpact=g_RG_GUI_NewsImpactMode;
@@ -1207,13 +1363,22 @@ void RG_NewsEngineUpdate()
    // Network access is deliberately performed only from the 1-second timer,
    // never from RG_UpdateGUI/OnTick. A short timeout prevents MT4 from
    // becoming unresponsive when the feed is unreachable.
-   if(g_RG_NewsLastFetch==0 || TimeCurrent()-g_RG_NewsLastFetch>=RG_NEWS_REFRESH_SEC)
+   // (1) Another chart (or an earlier session) already has newer data: use it
+   //    at once instead of downloading again.
+   double cacheStamp=(GlobalVariableCheck(RG_NEWS_GV_STAMP) ? GlobalVariableGet(RG_NEWS_GV_STAMP) : 0.0);
+   if(cacheStamp>0.0 && (double)g_RG_NewsCacheStamp<cacheStamp)
    {
-      if(g_RG_NewsLastAttempt==0 || TimeCurrent()-g_RG_NewsLastAttempt>=120)
-      {
-         if(RG_NewsFetch())
-            g_RG_NewsDrawDirty=true;
-      }
+      if(RG_NewsLoadCache())
+         g_RG_NewsDrawDirty=true;
+      g_RG_NewsCacheStamp=(datetime)cacheStamp;
+   }
+
+   // (2) Refresh when the shared data is older than RG_NEWS_REFRESH_SEC. The
+   //    download itself is serialized across charts inside RG_NewsFetch().
+   if(cacheStamp<=0.0 || (double)TimeLocal()-cacheStamp>=RG_NEWS_REFRESH_SEC)
+   {
+      if(RG_NewsFetch())
+         g_RG_NewsDrawDirty=true;
    }
 
    if(g_RG_NewsDrawDirty)
@@ -2559,6 +2724,44 @@ int RG_GUI_ActivePositionCount()
 // Body of a PENDING order row: type, lot, entry (+SL/TP) and one wide red
 // CANCEL ORDER button (named like the X button, so the normal click path
 // finds the ticket; the click handler deletes the order instead of closing).
+// Maximum characters of the TRADE DESCRIPTION text (the stored file has no limit).
+#define RG_GUI_DESCRIPTION_MAX 1500
+
+// " | TP1" / " | TP3": which take-profit a part of a split trade belongs to
+// (TP1 = nearest). Empty for ordinary single orders. The order must be selected.
+string RG_GUI_SplitTagText()
+{
+   int gid=0;
+   int lvl=0;
+
+   if(!RG_SplitParse(OrderComment(),gid,lvl))
+      return("");
+
+   return("  |  TP"+IntegerToString(lvl));
+}
+
+// Estimated pixel width of a row text. No GDI calls: pure arithmetic, safe to
+// run on every refresh.
+int RG_GUI_RowTextWidth(string text,int fs)
+{
+   double disp=g_RG_GUI_DisplayScale;
+   if(disp<=0.0)
+      disp=1.0;
+
+   // Points -> pixels depends on the Windows display scale. Calibrated on the
+   // user's screenshots (about 8.3 px per character at the normal row font).
+   return((int)(StringLen(text)*fs*disp*0.74));
+}
+
+// Left X of a row title so the text is centred in the row and never leaves it.
+int RG_GUI_RowTitleX(string text,int x,int width)
+{
+   int tx=x+((width-RG_GUI_RowTextWidth(text,RG_GUI_POSITION_TEXT_SIZE))/2);
+   if(tx<x+RG_GUI_S(10))
+      tx=x+RG_GUI_S(10);
+   return(tx);
+}
+
 void RG_GUI_DrawPendingRowBody(int ticket,int x,int y,int width)
 {
    if(!OrderSelect(ticket,SELECT_BY_TICKET))
@@ -2572,10 +2775,12 @@ void RG_GUI_DrawPendingRowBody(int ticket,int x,int y,int width)
    double sl=OrderStopLoss();
    double tp=OrderTakeProfit();
 
+   string pendingTitle=symbol+"  |  "+RG_GUI_PendingTypeName(type)+RG_GUI_SplitTagText();
+
    RG_GUI_CreateText(
       RG_GUI_PosText(ticket),
-      symbol+"  |  "+RG_GUI_PendingTypeName(type),
-      x+(width/2),
+      pendingTitle,
+      RG_GUI_RowTitleX(pendingTitle,x,width),
       y+8,
       RG_GUI_TEXT,
       RG_GUI_POSITION_TEXT_SIZE,
@@ -2594,17 +2799,34 @@ void RG_GUI_DrawPendingRowBody(int ticket,int x,int y,int width)
 
    string info="@ "+DoubleToString(entry,digits);
    if(sl>0.0)
-      info+="   SL "+DoubleToString(sl,digits);
+      info+="  SL "+DoubleToString(sl,digits);
    if(tp>0.0)
-      info+="   TP "+DoubleToString(tp,digits);
+      info+="  TP "+DoubleToString(tp,digits);
+
+   // The entry / SL / TP line used to start at a fixed X and ran over the right
+   // frame and the scrollbar. Keep it between the Lot text and the row's right
+   // edge: right-aligned, and a smaller font only when it still does not fit.
+   int infoFs=RG_GUI_POSITION_TEXT_SIZE;
+   int infoLeftLimit=x+RG_GUI_S(12)+RG_GUI_RowTextWidth("Lot : 0.00",RG_GUI_POSITION_TEXT_SIZE)+RG_GUI_S(10);
+   int infoRight=x+width-RG_GUI_S(10);
+   int infoAvail=infoRight-infoLeftLimit;
+   int infoW=RG_GUI_RowTextWidth(info,infoFs);
+   while(infoW>infoAvail && infoFs>7)
+   {
+      infoFs--;
+      infoW=RG_GUI_RowTextWidth(info,infoFs);
+   }
+   int infoX=infoRight-infoW;
+   if(infoX<infoLeftLimit)
+      infoX=infoLeftLimit;
 
    RG_GUI_CreateText(
       RG_GUI_PosInfo(ticket),
       info,
-      x+RG_GUI_S(120),
+      infoX,
       y+RG_GUI_S(40),
       RG_GUI_YELLOW,
-      RG_GUI_POSITION_TEXT_SIZE,
+      infoFs,
       RG_GUI_Z_TEXT
    );
 
@@ -2700,7 +2922,8 @@ void RG_GUI_DrawPositionRow(
    string title=
       symbol+
       "  |  "+
-      side;
+      side+
+      RG_GUI_SplitTagText();
 
    RG_GUI_CreateText(
       RG_GUI_PosText(ticket),
@@ -3622,11 +3845,31 @@ void RG_GUI_ToggleProtectionMode()
 // Calculate Risk Lot
 //====================================================
 
+// Risk limit check result of the last RG_GUI_CalculateRiskLot() call:
+// true = even the broker minimum lot risks MORE than the allowed risk, so the
+// position is NOT ALLOWED (the volume is never rounded UP to the minimum lot).
+bool   g_RG_MinLotNotAllowed=false;
+double g_RG_MinLotRisk=0.0;     // money risked by the minimum lot at this stop
+double g_RG_MinLotAllowed=0.0;  // money risk allowed by the selected risk mode
+double g_RG_MinLotValue=0.0;    // the broker minimum lot
+
+string RG_GUI_NotAllowedReason()
+{
+   if(!g_RG_MinLotNotAllowed)
+      return("");
+
+   return("min lot "+DoubleToString(g_RG_MinLotValue,2)+" risks $"+
+          DoubleToString(g_RG_MinLotRisk,2)+" > allowed $"+
+          DoubleToString(g_RG_MinLotAllowed,2));
+}
+
 double RG_GUI_CalculateRiskLot(
    int direction,
    double entry,
    double sl)
 {
+   g_RG_MinLotNotAllowed=false;
+
    if(direction!=OP_BUY &&
       direction!=OP_SELL)
    {
@@ -3833,7 +4076,8 @@ double RG_GUI_CalculateRiskLot(
             MathFloor(
                pyrBaseRisk/
                lossPerLot/
-               lotStep
+               lotStep+
+               0.0000001
             )*lotStep
          ),
          2
@@ -3848,24 +4092,32 @@ double RG_GUI_CalculateRiskLot(
    if(lot>brokerMaxLot)
       lot=brokerMaxLot;
 
+   // Round DOWN to the lot step (the tiny epsilon only absorbs floating point
+   // noise when the risk fits the step exactly). Never round up: the risk of
+   // the position must not exceed the allowed risk.
    lot=
       MathFloor(
-         lot/lotStep
+         lot/lotStep+
+         0.0000001
       )*
       lotStep;
 
    if(lot<minLot)
    {
-      // A pyramid that lowered the volume below the broker minimum:
-      // the position is not allowed (without the pyramid the old rule
-      // "use the minimum lot" still applies).
+      // A pyramid that lowered the volume below the broker minimum.
       if(g_RG_PyrAdd<0.0)
       {
          g_RG_PyrNotAllowed=true;
          return(0);
       }
 
-      lot=minLot;
+      // Percent / dollar risk: the broker minimum lot already risks more than
+      // the allowed risk -> NOT ALLOWED (the old code opened the minimum lot).
+      g_RG_MinLotNotAllowed=true;
+      g_RG_MinLotValue=minLot;
+      g_RG_MinLotRisk=minLot*lossPerLot;
+      g_RG_MinLotAllowed=riskMoney;
+      return(0);
    }
 
    if(lot>brokerMaxLot)
@@ -3988,6 +4240,13 @@ void RG_GUI_UpdateRiskInfo()
       text="NOT ALLOWED - pyramid: last "+IntegerToString(g_RG_PyrUsed)+" trades "+
            (g_RG_PyrNet>=0.0 ? "+$" : "-$")+DoubleToString(MathAbs(g_RG_PyrNet),2);
       infoColor=clrTomato;
+   }
+   else if(RG_RuntimePreviewActive() &&
+           g_RG_MinLotNotAllowed)
+   {
+      text="NOT ALLOWED - "+RG_GUI_NotAllowedReason();
+      infoColor=clrTomato;
+      ObjectSetInteger(0,RG_GUI_RISK_INFO,OBJPROP_FONTSIZE,RG_GUI_FS(8));
    }
 
    RG_GUI_SetText(
@@ -4150,14 +4409,16 @@ void RG_GUI_UpdateRiskControls()
    if(mode==RG_RISK_LOT)
       digits=2;
 
-   RG_GUI_SetText(
-      RG_GUI_RISK_VALUE,
-      DoubleToString(
-         value,
-         digits
-      ),
-      RG_GUI_TEXT
-   );
+   // While the trader is typing (blue border) the box is left alone.
+   if((color)ObjectGetInteger(0,RG_GUI_RISK_VALUE,OBJPROP_BORDER_COLOR)!=clrDodgerBlue)
+      RG_GUI_SetText(
+         RG_GUI_RISK_VALUE,
+         DoubleToString(
+            value,
+            digits
+         ),
+         RG_GUI_TEXT
+      );
 
    if(ObjectFind(
       0,
@@ -4951,7 +5212,7 @@ void RG_GUI_CreateToolsSessionsPanel(int x,int y,int w)
    RG_GUI_CreateText(
       RG_GUI_SessionControlName("INFO"),
       "Sydney | Tokyo | London | New York  |  Broker Server Time",
-      cx,yy+3*(rowH+gap)+RG_GUI_S(2),
+      cx,yy+2*(rowH+gap)+rowH+RG_GUI_S(4),
       RG_GUI_MUTED,RG_GUI_FS(6),RG_GUI_Z_TEXT
    );
 }
@@ -5060,6 +5321,12 @@ string RG_GUI_ST_LabelModeName()
 string RG_GUI_ST_SpecialTimesSectionName()
 {
    return(RG_GUI_TOOLS_PREFIX+"SECTION_SPECIAL_TIMES");
+}
+
+// Master ON/OFF of ALL Special Times (button on the right of the section title).
+string RG_GUI_ST_MasterName()
+{
+   return(RG_GUI_TOOLS_PREFIX+"ST_MASTER");
 }
 
 //====================================================
@@ -5173,7 +5440,7 @@ void RG_GUI_RefreshNewsPanel()
    int x=RG_GUI_GetPanelX(w);
    int y=RG_GUI_GetPanelY();
    int pw=w;
-   int sessionH=(g_RG_GUI_SessionsOpen ? RG_GUI_S(138) : RG_GUI_S(44));
+   int sessionH=RG_GUI_ToolsSplitH()+RG_GUI_SessionsBodyH();
    int specialH=(g_RG_GUI_SpecialTimesOpen ? RG_GUI_S(396) : RG_GUI_S(48));
    int newsH=RG_GUI_S(176);
    if(!g_RG_GUI_NewsOpen)
@@ -5444,6 +5711,250 @@ void RG_GUI_UpdateLiveZonesButton()
    ObjectSetString(0,RG_GUI_LVZ_BTN,OBJPROP_TOOLTIP,"Show / hide the live SL-TP zones of open positions on the chart");
 }
 
+//====================================================
+// HAMI10zM: RULES card (TOOLS tab) - per symbol
+//====================================================
+string RG_GUI_RuleActionText(int level,int action)
+{
+   if(action==(int)RG_TPSL_BE) return("SL -> BE");
+   if(action==(int)RG_TPSL_RF) return("SL -> RF");
+   if(action==(int)RG_TPSL_PREV) return(level<=1 ? "SL -> ENTRY" : "SL -> TP1");
+
+   return("KEEP SL");
+}
+
+// Next action in the cycle (TP1 has no "previous TP": it equals Break-Even).
+int RG_GUI_RuleNextAction(int level,int action)
+{
+   int a=action+1;
+
+   if(a>3) a=0;
+   if(level<=1 && a==(int)RG_TPSL_PREV) a=0;
+
+   return(a);
+}
+
+void RG_GUI_UpdateRulesCard()
+{
+   if(ObjectFind(0,RG_GUI_RULE_TITLE)<0)
+      return;
+
+   int prof=RG_RuntimeRuleProfile();
+
+   ObjectSetString(0,RG_GUI_RULE_TITLE,OBJPROP_TEXT,
+      "RULES  "+Symbol()+(prof==0 ? "  (custom)" : "")+(g_RG_GUI_RulesOpen ? "   [ - ]" : "   [ + ]"));
+   ObjectSetInteger(0,RG_GUI_RULE_TITLE,OBJPROP_STATE,false);
+   ObjectSetString(0,RG_GUI_RULE_TITLE,OBJPROP_TOOLTIP,"Click to fold / unfold the RULES card");
+
+   string pn[3]={"SAFE","BALANCED","RUNNER"};
+   string pt[3]={
+      "TP1: SL to Risk-Free. TP2: SL to TP1.",
+      "TP1: SL to Break-Even. TP2: SL to TP1.",
+      "Like BALANCED + Trailing armed when TP2 is hit."};
+
+   for(int i=0;i<3;i++)
+   {
+      string nm=RG_GUI_RULE_PROF1;
+      if(i==1) nm=RG_GUI_RULE_PROF2;
+      if(i==2) nm=RG_GUI_RULE_PROF3;
+
+      if(ObjectFind(0,nm)<0) continue;
+
+      ObjectSetString(0,nm,OBJPROP_TEXT,pn[i]);
+      ObjectSetInteger(0,nm,OBJPROP_BGCOLOR,(prof==i+1 ? RG_GUI_GREEN : RG_GUI_HEADER_BG));
+      ObjectSetInteger(0,nm,OBJPROP_COLOR,RG_GUI_TEXT);
+      ObjectSetInteger(0,nm,OBJPROP_STATE,false);
+      ObjectSetString(0,nm,OBJPROP_TOOLTIP,pt[i]+" (this symbol only; the Risk-Free distance is not part of a profile)");
+   }
+
+   if(ObjectFind(0,RG_GUI_RULE_RF_V)>=0)
+   {
+      ObjectSetString(0,RG_GUI_RULE_RF_V,OBJPROP_TEXT,IntegerToString(RG_RuntimeRiskFreeTriggerPips())+" pips");
+      ObjectSetInteger(0,RG_GUI_RULE_RF_V,OBJPROP_STATE,false);
+   }
+
+   for(int lv=1;lv<=2;lv++)
+   {
+      string an=(lv==1 ? RG_GUI_RULE_A1 : RG_GUI_RULE_A2);
+      string tn=(lv==1 ? RG_GUI_RULE_T1 : RG_GUI_RULE_T2);
+
+      if(ObjectFind(0,an)>=0)
+      {
+         int act=RG_RuntimeDefaultTPAction(lv);
+         ObjectSetString(0,an,OBJPROP_TEXT,RG_GUI_RuleActionText(lv,act));
+         ObjectSetInteger(0,an,OBJPROP_BGCOLOR,(act==(int)RG_TPSL_NONE ? RG_GUI_HEADER_BG : RG_PAL_ACCENT));
+         ObjectSetInteger(0,an,OBJPROP_COLOR,RG_GUI_TEXT);
+         ObjectSetInteger(0,an,OBJPROP_STATE,false);
+         ObjectSetString(0,an,OBJPROP_TOOLTIP,"What happens to the remaining parts when the TP"+IntegerToString(lv)+" part reaches its take profit (click to change)");
+      }
+
+      if(ObjectFind(0,tn)>=0)
+      {
+         bool tr=RG_RuntimeDefaultTPTrail(lv);
+         ObjectSetString(0,tn,OBJPROP_TEXT,(tr ? "TR: ON" : "TR: OFF"));
+         ObjectSetInteger(0,tn,OBJPROP_BGCOLOR,(tr ? RG_GUI_GREEN : RG_GUI_HEADER_BG));
+         ObjectSetInteger(0,tn,OBJPROP_COLOR,RG_GUI_TEXT);
+         ObjectSetInteger(0,tn,OBJPROP_STATE,false);
+         ObjectSetString(0,tn,OBJPROP_TOOLTIP,"Arm the Trailing of the remaining parts when TP"+IntegerToString(lv)+" is hit (uses the trailing setup of the part)");
+      }
+   }
+}
+
+void RG_GUI_CreateRulesCard(int x,int y,int pw)
+{
+   int pad=RG_GUI_S(10);
+   int gap=RG_GUI_S(5);
+   int rowH=RG_GUI_S(30);
+
+   // Header = fold button (same [ - ] / [ + ] habit as the other TOOLS sections).
+   RG_GUI_CreateButton(
+      RG_GUI_RULE_TITLE,
+      "RULES",
+      x+pad,
+      y+RG_GUI_S(2),
+      pw-(2*pad),
+      RG_GUI_S(28),
+      RG_GUI_HEADER_BG,
+      RG_GUI_YELLOW,
+      RG_GUI_Z_BUTTON+800
+   );
+   ObjectSetInteger(0,RG_GUI_RULE_TITLE,OBJPROP_FONTSIZE,RG_GUI_FS(10));
+
+   if(!g_RG_GUI_RulesOpen)
+   {
+      RG_GUI_UpdateRulesCard();
+      return;
+   }
+
+   // Profiles
+   int bw=(pw-(2*pad)-(2*gap))/3;
+   int py=y+RG_GUI_S(30);
+   string pn[3];
+   pn[0]=RG_GUI_RULE_PROF1;
+   pn[1]=RG_GUI_RULE_PROF2;
+   pn[2]=RG_GUI_RULE_PROF3;
+
+   for(int i=0;i<3;i++)
+   {
+      RG_GUI_CreateButton(pn[i],"PROFILE",x+pad+i*(bw+gap),py,bw,rowH,RG_GUI_HEADER_BG,RG_GUI_TEXT,RG_GUI_Z_BUTTON+800);
+      ObjectSetInteger(0,pn[i],OBJPROP_FONTSIZE,RG_GUI_FS(9));
+   }
+
+   // Auto Risk-Free distance
+   int ry=y+RG_GUI_S(68);
+   int btnW=RG_GUI_S(40);
+   int valW=RG_GUI_S(100);
+   int plusX=x+pw-pad-btnW;
+   int valX=plusX-gap-valW;
+   int minusX=valX-gap-btnW;
+
+   RG_GUI_CreateText(RG_GUI_RULE_RF_L,"AUTO RF AFTER",x+RG_GUI_S(14),ry+RG_GUI_S(6),RG_GUI_TEXT,RG_GUI_FS(9),RG_GUI_Z_TEXT+10);
+   RG_GUI_CreateButton(RG_GUI_RULE_RF_M,"-",minusX,ry,btnW,rowH,RG_GUI_HEADER_BG,RG_GUI_TEXT,RG_GUI_Z_BUTTON+800);
+   RG_GUI_CreateButton(RG_GUI_RULE_RF_V,"0 pips",valX,ry,valW,rowH,RG_GUI_EDIT_BG,RG_GUI_EDIT_TEXT,RG_GUI_Z_BUTTON+800);
+   RG_GUI_CreateButton(RG_GUI_RULE_RF_P,"+",plusX,ry,btnW,rowH,RG_GUI_HEADER_BG,RG_GUI_TEXT,RG_GUI_Z_BUTTON+800);
+   ObjectSetString(0,RG_GUI_RULE_RF_M,OBJPROP_TOOLTIP,"Smaller distance (click: -50 pips)");
+   ObjectSetString(0,RG_GUI_RULE_RF_P,OBJPROP_TOOLTIP,"Larger distance (click: +50 pips)");
+   ObjectSetString(0,RG_GUI_RULE_RF_V,OBJPROP_TOOLTIP,"Profit (pips) the price must reach before AUTO RF moves the stop to Risk-Free. Separate for every symbol.");
+   ObjectSetInteger(0,RG_GUI_RULE_RF_M,OBJPROP_FONTSIZE,RG_GUI_FS(10));
+   ObjectSetInteger(0,RG_GUI_RULE_RF_P,OBJPROP_FONTSIZE,RG_GUI_FS(10));
+   ObjectSetInteger(0,RG_GUI_RULE_RF_V,OBJPROP_FONTSIZE,RG_GUI_FS(9));
+
+   // TP1 / TP2 behaviour
+   int trW=RG_GUI_S(92);
+   int lblW=RG_GUI_S(86);
+   int actX=x+pad+lblW;
+   int trX=x+pw-pad-trW;
+   int actW=trX-gap-actX;
+
+   int y1=y+RG_GUI_S(106);
+   int y2=y+RG_GUI_S(142);
+
+   RG_GUI_CreateText(RG_GUI_RULE_A1_L,"TP1 HIT",x+RG_GUI_S(14),y1+RG_GUI_S(6),RG_GUI_TEXT,RG_GUI_FS(9),RG_GUI_Z_TEXT+10);
+   RG_GUI_CreateButton(RG_GUI_RULE_A1,"KEEP SL",actX,y1,actW,rowH,RG_GUI_HEADER_BG,RG_GUI_TEXT,RG_GUI_Z_BUTTON+800);
+   RG_GUI_CreateButton(RG_GUI_RULE_T1,"TR: OFF",trX,y1,trW,rowH,RG_GUI_HEADER_BG,RG_GUI_TEXT,RG_GUI_Z_BUTTON+800);
+
+   RG_GUI_CreateText(RG_GUI_RULE_A2_L,"TP2 HIT",x+RG_GUI_S(14),y2+RG_GUI_S(6),RG_GUI_TEXT,RG_GUI_FS(9),RG_GUI_Z_TEXT+10);
+   RG_GUI_CreateButton(RG_GUI_RULE_A2,"KEEP SL",actX,y2,actW,rowH,RG_GUI_HEADER_BG,RG_GUI_TEXT,RG_GUI_Z_BUTTON+800);
+   RG_GUI_CreateButton(RG_GUI_RULE_T2,"TR: OFF",trX,y2,trW,rowH,RG_GUI_HEADER_BG,RG_GUI_TEXT,RG_GUI_Z_BUTTON+800);
+
+   ObjectSetInteger(0,RG_GUI_RULE_A1,OBJPROP_FONTSIZE,RG_GUI_FS(9));
+   ObjectSetInteger(0,RG_GUI_RULE_A2,OBJPROP_FONTSIZE,RG_GUI_FS(9));
+   ObjectSetInteger(0,RG_GUI_RULE_T1,OBJPROP_FONTSIZE,RG_GUI_FS(9));
+   ObjectSetInteger(0,RG_GUI_RULE_T2,OBJPROP_FONTSIZE,RG_GUI_FS(9));
+
+   RG_GUI_UpdateRulesCard();
+}
+
+// Click on the RULES card. true = handled.
+bool RG_GUI_HandleRulesClick(string name)
+{
+   if(StringFind(name,RG_GUI_RULE_PREFIX,0)!=0)
+      return(false);
+
+   string msg="";
+
+   if(name==RG_GUI_RULE_TITLE)
+   {
+      g_RG_GUI_RulesOpen=!g_RG_GUI_RulesOpen;
+      RG_GUI_SaveToolsPreferences();
+      RG_CreatePanel();
+      return(true);
+   }
+
+   if(name==RG_GUI_RULE_PROF1 || name==RG_GUI_RULE_PROF2 || name==RG_GUI_RULE_PROF3)
+   {
+      int p=1;
+      if(name==RG_GUI_RULE_PROF2) p=2;
+      if(name==RG_GUI_RULE_PROF3) p=3;
+
+      RG_RuntimeApplyRuleProfile(p);
+      msg=Symbol()+" rules: "+(p==1 ? "SAFE" : (p==2 ? "BALANCED" : "RUNNER"));
+   }
+   else if(name==RG_GUI_RULE_RF_M || name==RG_GUI_RULE_RF_P)
+   {
+      int v=RG_RuntimeRiskFreeTriggerPips()+(name==RG_GUI_RULE_RF_P ? 50 : -50);
+
+      RG_RuntimeSetRiskFreeTriggerPips(v);
+      msg=Symbol()+" auto RF after "+IntegerToString(RG_RuntimeRiskFreeTriggerPips())+" pips";
+   }
+   else if(name==RG_GUI_RULE_A1 || name==RG_GUI_RULE_A2)
+   {
+      int lv=(name==RG_GUI_RULE_A1 ? 1 : 2);
+
+      RG_RuntimeSetTPAction(lv,RG_GUI_RuleNextAction(lv,RG_RuntimeDefaultTPAction(lv)));
+      msg=Symbol()+" TP"+IntegerToString(lv)+" hit: "+RG_GUI_RuleActionText(lv,RG_RuntimeDefaultTPAction(lv));
+   }
+   else if(name==RG_GUI_RULE_T1 || name==RG_GUI_RULE_T2)
+   {
+      int lv2=(name==RG_GUI_RULE_T1 ? 1 : 2);
+
+      RG_RuntimeSetTPTrail(lv2,!RG_RuntimeDefaultTPTrail(lv2));
+      msg=Symbol()+" TP"+IntegerToString(lv2)+" hit: trailing "+(RG_RuntimeDefaultTPTrail(lv2) ? "ON" : "OFF");
+   }
+   else
+      return(true);   // title / labels: nothing to do
+
+   RG_GUI_UpdateRulesCard();
+   RG_MainStatus(msg);
+   ChartRedraw();
+
+   return(true);
+}
+
+void RG_GUI_UpdateLinkButton()
+{
+   if(ObjectFind(0,RG_GUI_LINK_BTN)<0)
+      return;
+
+   bool on=RG_SplitLinkEnabled();
+
+   ObjectSetString(0,RG_GUI_LINK_BTN,OBJPROP_TEXT,(on ? "LINK PARTS: ON" : "LINK PARTS: OFF"));
+   ObjectSetInteger(0,RG_GUI_LINK_BTN,OBJPROP_BGCOLOR,(on ? RG_GUI_GREEN : RG_GUI_HEADER_BG));
+   ObjectSetInteger(0,RG_GUI_LINK_BTN,OBJPROP_COLOR,RG_GUI_TEXT);
+   ObjectSetInteger(0,RG_GUI_LINK_BTN,OBJPROP_STATE,false);
+   ObjectSetString(0,RG_GUI_LINK_BTN,OBJPROP_TOOLTIP,"ON: BE / RF / TR pressed on one part of a split position, and an SL line dragged on the chart, is applied to all its parts. OFF: each part alone.");
+}
+
 void RG_GUI_UpdatePosZoneButton(int ticket)
 {
    if(ObjectFind(0,RG_GUI_PosZone(ticket))<0)
@@ -5488,6 +5999,75 @@ bool RG_GUI_KellyEdit(string name,int x,int y,int w,int h,string text)
    ObjectSetString(0,name,OBJPROP_TEXT,text);
    ObjectSetString(0,name,OBJPROP_TOOLTIP,"Kelly MAX RISK cap in % (0.1 - 5). No suggestion is ever above it.");
 
+   return(true);
+}
+
+// HAMI10zC: the Risk value box of the panel is typeable (click, type, Enter).
+// It is a read-only OBJ_EDIT; the keyboard is fed by RG_FocusEditKey (HAMI.mq4).
+bool RG_GUI_RiskValueEdit(string name,int x,int y,int w,int h)
+{
+   if(ObjectFind(0,name)<0)
+      if(!ObjectCreate(0,name,OBJ_EDIT,0,0,0))
+         return(false);
+
+   ObjectSetInteger(0,name,OBJPROP_CORNER,CORNER_LEFT_UPPER);
+   ObjectSetInteger(0,name,OBJPROP_XDISTANCE,x);
+   ObjectSetInteger(0,name,OBJPROP_YDISTANCE,y);
+   ObjectSetInteger(0,name,OBJPROP_XSIZE,w);
+   ObjectSetInteger(0,name,OBJPROP_YSIZE,h);
+   ObjectSetInteger(0,name,OBJPROP_BGCOLOR,RG_GUI_EDIT_BG);
+   ObjectSetInteger(0,name,OBJPROP_COLOR,RG_GUI_TEXT);
+   ObjectSetInteger(0,name,OBJPROP_BORDER_COLOR,clrDimGray);
+   ObjectSetInteger(0,name,OBJPROP_FONTSIZE,RG_GUI_TEXT_SIZE);
+   ObjectSetString(0,name,OBJPROP_FONT,RG_GUI_FONT);
+   ObjectSetInteger(0,name,OBJPROP_ALIGN,ALIGN_CENTER);
+   ObjectSetInteger(0,name,OBJPROP_READONLY,true);
+   ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
+   ObjectSetInteger(0,name,OBJPROP_SELECTED,false);
+   ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
+   ObjectSetInteger(0,name,OBJPROP_BACK,false);
+   ObjectSetInteger(0,name,OBJPROP_ZORDER,RG_GUI_Z_TEXT);
+   ObjectSetString(0,name,OBJPROP_TOOLTIP,"Click, type the risk (% or $) and press Enter. Esc cancels. The - / + buttons still work.");
+
+   return(true);
+}
+
+// The typed risk was committed: validate it and store it for the current mode.
+// Returns true when `name` is the risk box.
+bool RG_GUI_RiskValueHandleEndEdit(string name)
+{
+   if(name!=RG_GUI_RISK_VALUE)
+      return(false);
+
+   ENUM_RG_RISK_MODE mode=RG_RuntimeRiskMode();
+
+   string t=ObjectGetString(0,name,OBJPROP_TEXT);
+   StringReplace(t,",",".");
+   StringReplace(t,"%",""); StringReplace(t,"$",""); StringReplace(t,"|"," ");
+   StringTrimLeft(t); StringTrimRight(t);
+
+   double v=StringToDouble(t);
+
+   if(StringLen(t)>0 && v>0.0 && mode!=RG_RISK_LOT)
+   {
+      if(mode==RG_RISK_PERCENT)
+      {
+         if(v>100.0) v=100.0;
+         if(v<0.01)  v=0.01;
+         v=NormalizeDouble(v,2);
+      }
+      else
+      {
+         if(v<1.0) v=1.0;
+         v=NormalizeDouble(v,2);
+      }
+
+      RG_RuntimeSetRiskValue(v);
+   }
+
+   // Empty / zero / unreadable text keeps the old value.
+   ObjectSetInteger(0,name,OBJPROP_BORDER_COLOR,clrDimGray);
+   RG_GUI_UpdateRiskControls();
    return(true);
 }
 
@@ -5661,7 +6241,7 @@ void RG_GUI_DeleteJournalRev2Objects()
    ObjectDelete(0,RG_GUI_JV_PREFIX+"COLL");
    ObjectDelete(0,RG_GUI_JV_REPORT_PANEL); ObjectDelete(0,RG_GUI_JV_REPORT_PANEL+"_T");
    ObjectDelete(0,RG_GUI_JV_FILTER_FROM_LABEL); ObjectDelete(0,RG_GUI_JV_FILTER_TO_LABEL); ObjectDelete(0,RG_GUI_JV_RANGE_SUM);
-   ObjectDelete(0,RG_GUI_JV_REPORT); ObjectDelete(0,RG_GUI_JV_REPORT+"_T"); ObjectDelete(0,RG_GUI_JV_REPORT_CLOSE); ObjectDelete(0,RG_GUI_JV_REPORT_GEN); ObjectDelete(0,RG_GUI_JV_REPORT_FROM); ObjectDelete(0,RG_GUI_JV_REPORT_TO); ObjectDelete(0,RG_GUI_JV_REPORT_TODAY); ObjectDelete(0,RG_GUI_JV_REPORT_WEEK); ObjectDelete(0,RG_GUI_JV_REPORT_ALL); ObjectDelete(0,RG_GUI_JV_REPORT_MONTH); ObjectDelete(0,RG_GUI_JV_REPORT_SUM);
+   ObjectDelete(0,RG_GUI_JV_REPORT); ObjectDelete(0,RG_GUI_JV_REPORT+"_T"); ObjectDelete(0,RG_GUI_JV_REPORT_CLOSE); ObjectDelete(0,RG_GUI_JV_REPORT_GEN); ObjectDelete(0,RG_GUI_JV_REPORT_FROM); ObjectDelete(0,RG_GUI_JV_REPORT_TO); ObjectDelete(0,RG_GUI_JV_REPORT_TODAY); ObjectDelete(0,RG_GUI_JV_REPORT_WEEK); ObjectDelete(0,RG_GUI_JV_REPORT_ALL); ObjectDelete(0,RG_GUI_JV_REPORT_MONTH); ObjectDelete(0,RG_GUI_JV_REPORT_SUM); ObjectDelete(0,RG_GUI_JV_REPORT_SUM+"_LEG");
 }
 
 bool RG_GUI_JV_EditField(string name,string text,int x,int y,int w,int h,int fontSize)
@@ -5745,19 +6325,35 @@ string RG_GUI_JournalDescriptionKeyText(int key,string flags)
    if(GetAsyncKeyState(17)<0) state[17]=128; // Ctrl
    if(GetAsyncKeyState(18)<0) state[18]=128; // Alt
 
-   long layout=GetKeyboardLayout(0);
-   if(layout!=0)
+   // HAMI10j: the old calls took the keyboard layout handle (HKL) as a 64-bit
+   // `long`. In a 32-bit MT4 an HKL is 4 bytes, so the call corrupted the stack
+   // ("stack damaged, check DLL function call", RG_GUI.mqh line of
+   // MapVirtualKeyExW) and the EA stopped on the first typed character.
+   // MapVirtualKeyW / ToUnicode have NO pointer-sized parameter and use the
+   // layout of the current thread, so they are correct in 32- and 64-bit MT4.
+   uint scan=MapVirtualKeyW((uint)key,0);
+   ushort outChars[8];
+   ArrayInitialize(outChars,0);
+   // wFlags=4: do not change the keyboard state (dead keys).
+   int count=0;
+
+   // The EA thread keeps the layout it had when it started, so a language switch
+   // made inside MT4 was ignored (Persian only worked after leaving MT4 once).
+   // Use the layout of the foreground window instead.
+   uint fgPid=0;
+   uint fgThread=GetWindowThreadProcessId(GetForegroundWindow(),fgPid);
+   int hkl=(fgThread>0 ? GetKeyboardLayout(fgThread) : 0);
+   if(hkl!=0)
+      count=ToUnicodeEx((uint)key,scan,state,outChars,8,4,hkl);
+
+   if(count<=0)
+      count=ToUnicode((uint)key,scan,state,outChars,8,4);
+   if(count>0 && outChars[0]>=32 && outChars[0]!=127)
    {
-      uint scan=MapVirtualKeyExW((uint)key,0,layout);
-      ushort outChars[8];
-      ArrayInitialize(outChars,0);
-      int count=ToUnicodeEx((uint)key,scan,state,outChars,8,0,layout);
-      if(count>0 && outChars[0]>=32 && outChars[0]!=127)
-      {
-         string result=" ";
-         StringSetChar(result,0,(int)outChars[0]);
-         return(result);
-      }
+      // HAMI10s: the old code did `StringSetChar(result,0,..)`; in MQL4 that
+      // function RETURNS the changed string and leaves its argument untouched,
+      // so every typed character became a space (Excel cell = N spaces).
+      return(ShortToString(outChars[0]));
    }
 
    // Keep the known-safe ASCII path as a fallback.
@@ -5770,7 +6366,7 @@ bool RG_GUI_HandleJournalReportKeyDown(long key)
    int k=(int)key;
    string value=(g_RG_GUI_JournalReportEditField==1 ? g_RG_GUI_JournalReportFrom : g_RG_GUI_JournalReportTo);
    if(k==13 || k==27) { g_RG_GUI_JournalReportEditFocused=false; return(true); }
-   if(k==8) { int n=StringLen(value); if(n>0) value=StringSubstr(value,0,n-1); }
+   if(k==8) { int n=StringLen(value); if(n<=1) value=""; else value=StringSubstr(value,0,n-1); }
    else if(k==46) value="";
    else if(k>=48 && k<=57) { if(StringLen(value)<10) value+=CharToString((uchar)k); }
    else if(k==190 || k==110) { if(StringLen(value)<10) value+="."; }
@@ -5799,7 +6395,7 @@ bool RG_GUI_HandleJournalKeyDown(long key,string flags)
    if(k==8) // Backspace
    {
       int n=StringLen(g_RG_GUI_JournalEditBuffer);
-      if(n>0) g_RG_GUI_JournalEditBuffer=StringSubstr(g_RG_GUI_JournalEditBuffer,0,n-1);
+      if(n==1) g_RG_GUI_JournalEditBuffer=""; else if(n>1) g_RG_GUI_JournalEditBuffer=StringSubstr(g_RG_GUI_JournalEditBuffer,0,n-1);
       RG_GUI_JournalSetEditText(g_RG_GUI_JournalEditBuffer);
       return(true);
    }
@@ -5888,7 +6484,9 @@ void RG_GUI_JournalChecklistToggle()
 
 bool RG_GUI_JournalChecklistCollapsed()
 {
-   return(!RG_GUI_JournalChecklistPinned() && !g_RG_JVHoverOpen);
+   // g_RG_JournalForceOpen: a blocked SET keeps the checklist open until the
+   // preview ends or the trade is opened.
+   return(!RG_GUI_JournalChecklistPinned() && !g_RG_JVHoverOpen && !g_RG_JournalForceOpen);
 }
 
 void RG_GUI_JournalChecklistRebuild()
@@ -6144,6 +6742,182 @@ void RG_GUI_RefreshJournalPreviewState()
 }
 
 
+//====================================================
+// TRADE DESCRIPTION editor (HAMI10n)
+//
+// HAMI10m log: "description saved chars=0" although text was visible in the box.
+// Cause: a native OBJ_EDIT takes the keyboard itself when clicked, so the text
+// was typed INTO MT4's edit control (small native length limit, noise) and
+// CHARTEVENT_KEYDOWN never filled our buffer. There is NO native edit any more:
+// the box is a rectangle (click target) + a few OBJ_LABEL lines. The text lives
+// only in g_RG_GUI_JournalDescriptionBuffer (max RG_GUI_DESCRIPTION_MAX),
+// word-wrapped, the last lines always visible. No GDI text measuring.
+//====================================================
+#define RG_GUI_DESC_LINE_CAP 14
+
+string RG_GUI_DescLineName(int i)
+{
+   return(RG_GUI_JV_DESC_EDIT+"_L"+IntegerToString(i));
+}
+
+// Word-wrap into lines of at most maxChars characters. "\n" = hard line break.
+int RG_GUI_DescWrap(string text,int maxChars,string &out[])
+{
+   ArrayResize(out,0);
+   if(maxChars<4) maxChars=4;
+   int n=StringLen(text);
+   string cur="";
+   int lastSpace=-1;
+   int cnt=0;
+
+   for(int i=0;i<n;i++)
+   {
+      int code=StringGetCharacter(text,i);
+      if(code==13)
+         continue;
+
+      if(code==10)
+      {
+         ArrayResize(out,cnt+1);
+         out[cnt]=cur;
+         cnt++;
+         cur="";
+         lastSpace=-1;
+         continue;
+      }
+
+      string c=StringSubstr(text,i,1);
+
+      if(StringLen(cur)>=maxChars)
+      {
+         ArrayResize(out,cnt+1);
+         if(code!=32 && lastSpace>0)
+         {
+            out[cnt]=StringSubstr(cur,0,lastSpace);
+            cur=StringSubstr(cur,lastSpace+1)+c;
+         }
+         else
+         {
+            out[cnt]=cur;
+            cur=(code==32 ? "" : c);
+         }
+         cnt++;
+
+         lastSpace=-1;
+         for(int k=StringLen(cur)-1;k>=0;k--)
+         {
+            if(StringGetCharacter(cur,k)==32)
+            {
+               lastSpace=k;
+               break;
+            }
+         }
+         continue;
+      }
+
+      cur+=c;
+      if(code==32)
+         lastSpace=StringLen(cur)-1;
+   }
+
+   ArrayResize(out,cnt+1);
+   out[cnt]=cur;
+   cnt++;
+   return(cnt);
+}
+
+// Redraw the description from g_RG_GUI_JournalDescriptionBuffer. Called after
+// every key; it only changes properties of existing labels.
+void RG_GUI_JournalDescriptionRender()
+{
+   string en=RG_GUI_JV_DESC_EDIT;
+   if(ObjectFind(0,en)<0)
+      return;
+
+   int ex=(int)ObjectGetInteger(0,en,OBJPROP_XDISTANCE);
+   int ey=(int)ObjectGetInteger(0,en,OBJPROP_YDISTANCE);
+   int ew=(int)ObjectGetInteger(0,en,OBJPROP_XSIZE);
+   int eh=(int)ObjectGetInteger(0,en,OBJPROP_YSIZE);
+
+   int fs=RG_GUI_FS(18);
+   int padX=RG_GUI_S(8);
+   int padY=RG_GUI_S(6);
+   int lineH=RG_GUI_S(36);
+
+   int maxLines=(eh-2*padY)/lineH;
+   if(maxLines<1) maxLines=1;
+   if(maxLines>RG_GUI_DESC_LINE_CAP) maxLines=RG_GUI_DESC_LINE_CAP;
+
+   // Approximate character width (pixels) of Tahoma at this size; a little
+   // generous so a line never runs over the frame.
+   double disp=g_RG_GUI_DisplayScale;
+   if(disp<=0.0) disp=1.0;
+   double charW=fs*disp*0.70;
+   int maxChars=(int)((ew-2*padX-RG_GUI_S(10))/charW);
+
+   string lines[];
+   int total=RG_GUI_DescWrap(g_RG_GUI_JournalDescriptionBuffer,maxChars,lines);
+   int first=total-maxLines;
+   if(first<0) first=0;
+
+   bool focused=g_RG_GUI_JournalDescriptionEditFocused;
+   bool empty=(StringLen(g_RG_GUI_JournalDescriptionBuffer)==0);
+
+   color frame=(focused ? RG_GUI_YELLOW : RG_GUI_BORDER);
+   ObjectSetInteger(0,en,OBJPROP_BORDER_COLOR,frame);
+   ObjectSetInteger(0,en,OBJPROP_COLOR,frame);
+
+   for(int i=0;i<RG_GUI_DESC_LINE_CAP;i++)
+   {
+      string ln=RG_GUI_DescLineName(i);
+
+      if(i>=maxLines)
+      {
+         if(ObjectFind(0,ln)>=0)
+            ObjectDelete(0,ln);
+         continue;
+      }
+
+      int li=first+i;
+      string t="";
+      color tc=clrWhite;
+
+      if(li<total)
+         t=lines[li];
+
+      if(empty && i==0 && !focused)
+      {
+         t="Click here and type your note...";
+         tc=RG_GUI_MUTED;
+      }
+
+      if(focused && li==total-1)
+         t+="|";
+
+      if(t=="")
+         t=" ";
+
+      // Same helper and font as every other panel text (known to be visible);
+      // re-created per call, at most ~9 small labels per key press.
+      if(tc==clrWhite)
+         tc=RG_GUI_TEXT;
+      RG_GUI_CreateText(ln,t,ex+padX,ey+padY+i*lineH,tc,fs,RG_GUI_Z_TEXT+1320);
+      ObjectSetInteger(0,ln,OBJPROP_SELECTABLE,false);
+      ObjectSetInteger(0,ln,OBJPROP_SELECTED,false);
+   }
+
+   // Counter in the info line under the title.
+   string info=RG_GUI_JV_DESC_T+"_I";
+   if(ObjectFind(0,info)>=0)
+   {
+      string it="Ticket #"+IntegerToString(g_RG_GUI_JournalDescriptionTicket)+"  |  "+
+                IntegerToString(StringLen(g_RG_GUI_JournalDescriptionBuffer))+" / "+
+                IntegerToString(RG_GUI_DESCRIPTION_MAX)+" characters";
+      if(ObjectGetString(0,info,OBJPROP_TEXT)!=it)
+         ObjectSetString(0,info,OBJPROP_TEXT,it);
+   }
+}
+
 void RG_GUI_DeleteJournalDescriptionPanel()
 {
    // Restore normal chart keyboard handling and chart-object selection state.
@@ -6152,6 +6926,8 @@ void RG_GUI_DeleteJournalDescriptionPanel()
    ObjectDelete(0,RG_GUI_JV_DESC);
    ObjectDelete(0,RG_GUI_JV_DESC_T);
    ObjectDelete(0,RG_GUI_JV_DESC_EDIT);
+   for(int dli=0;dli<RG_GUI_DESC_LINE_CAP;dli++)
+      ObjectDelete(0,RG_GUI_DescLineName(dli));
    ObjectDelete(0,RG_GUI_JV_DESC_SAVE);
    ObjectDelete(0,RG_GUI_JV_DESC_SKIP);
    g_RG_GUI_JournalDescriptionOpen=false;
@@ -6182,33 +6958,27 @@ void RG_GUI_CreateJournalDescriptionPanel()
    if(!g_RG_GUI_JournalDescriptionOpen || g_RG_GUI_JournalDescriptionTicket<=0) return;
    int cw=(int)ChartGetInteger(0,CHART_WIDTH_IN_PIXELS,0);
    int ch=(int)ChartGetInteger(0,CHART_HEIGHT_IN_PIXELS,0);
-   int w=RG_GUI_S(560), h=RG_GUI_S(190);
+   int w=RG_GUI_S(560), h=RG_GUI_S(380);
    if(w>cw-RG_GUI_S(20)) w=cw-RG_GUI_S(20);
    if(h>ch-RG_GUI_S(20)) h=ch-RG_GUI_S(20);
    int x=(cw-w)/2, y=(ch-h)/2;
+   int editH=h-RG_GUI_S(58)-RG_GUI_S(46);
+   if(editH<RG_GUI_S(40)) editH=RG_GUI_S(40);
    if(ObjectFind(0,RG_GUI_JV_DESC)<0)
    {
       RG_GUI_CreateRect(RG_GUI_JV_DESC,x,y,w,h,RG_GUI_BG,RG_GUI_BORDER,RG_GUI_Z_PANEL+1300);
       RG_GUI_CreateText(RG_GUI_JV_DESC_T,"TRADE DESCRIPTION",x+RG_GUI_S(12),y+RG_GUI_S(10),RG_GUI_YELLOW,RG_GUI_FS(11),RG_GUI_Z_TEXT+1310);
       RG_GUI_CreateText(RG_GUI_JV_DESC_T+"_I","Ticket #"+IntegerToString(g_RG_GUI_JournalDescriptionTicket)+"  |  Add a note for this trade.",x+RG_GUI_S(12),y+RG_GUI_S(34),RG_GUI_MUTED,RG_GUI_FS(8),RG_GUI_Z_TEXT+1310);
-      RG_GUI_JV_EditField(RG_GUI_JV_DESC_EDIT,g_RG_GUI_JournalDescriptionBuffer,x+RG_GUI_S(12),y+RG_GUI_S(58),w-RG_GUI_S(24),RG_GUI_S(42),RG_GUI_FS(9));
-      // FIX12: the Description field is a protected visual editor. Keyboard
-      // input is handled by OnChartEvent so Backspace/Delete are consumed by
-      // the Description editor and never reach the chart-object deletion path.
-      // The text itself is still rendered by OBJ_EDIT for a familiar MT4 UI.
+      // HAMI10n: plain rectangle (no native OBJ_EDIT). Keyboard input is handled
+      // by OnChartEvent; the text is drawn by RG_GUI_JournalDescriptionRender().
+      RG_GUI_CreateRect(RG_GUI_JV_DESC_EDIT,x+RG_GUI_S(12),y+RG_GUI_S(58),w-RG_GUI_S(24),editH,RG_GUI_EDIT_BG,RG_GUI_BORDER,RG_GUI_Z_PANEL+1305);
       if(ObjectFind(0,RG_GUI_JV_DESC_EDIT)>=0)
       {
-         ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_READONLY,false);
          ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_SELECTABLE,false);
          ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_SELECTED,false);
-         ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_ZORDER,65000);
-         ObjectSetString(0,RG_GUI_JV_DESC_EDIT,OBJPROP_FONT,"Tahoma");
-         RG_GUI_JournalProtectChartObjects();
-         ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_SELECTABLE,false);
-         ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_SELECTED,false);
-         ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_READONLY,false);
-         ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_ZORDER,65000);
+         ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_ZORDER,RG_GUI_Z_PANEL+1305);
       }
+      RG_GUI_JournalProtectChartObjects();
       RG_GUI_CreateButton(RG_GUI_JV_DESC_SAVE,"SAVE",x+w-RG_GUI_S(142),y+h-RG_GUI_S(32),RG_GUI_S(60),RG_GUI_S(22),RG_GUI_GREEN,RG_GUI_TEXT,RG_GUI_Z_BUTTON+1320);
       RG_GUI_CreateButton(RG_GUI_JV_DESC_SKIP,"SKIP",x+w-RG_GUI_S(74),y+h-RG_GUI_S(32),RG_GUI_S(60),RG_GUI_S(22),RG_GUI_HEADER_BG,RG_GUI_TEXT,RG_GUI_Z_BUTTON+1320);
 
@@ -6218,9 +6988,9 @@ void RG_GUI_CreateJournalDescriptionPanel()
       {
          ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_SELECTABLE,false);
          ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_SELECTED,false);
-         ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_READONLY,false);
-         ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_ZORDER,65000);
+         ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_ZORDER,RG_GUI_Z_PANEL+1305);
       }
+      RG_GUI_JournalDescriptionRender();
    }
    else
    {
@@ -6228,6 +6998,7 @@ void RG_GUI_CreateJournalDescriptionPanel()
       ObjectSetInteger(0,RG_GUI_JV_DESC,OBJPROP_YDISTANCE,y);
       ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_XDISTANCE,x+RG_GUI_S(12));
       ObjectSetInteger(0,RG_GUI_JV_DESC_EDIT,OBJPROP_YDISTANCE,y+RG_GUI_S(58));
+      RG_GUI_JournalDescriptionRender();
    }
 }
 
@@ -6264,6 +7035,7 @@ void RG_GUI_CreateJournalReportPanel()
       ObjectSetInteger(0,RG_GUI_JV_REPORT_GEN,OBJPROP_FONTSIZE,RG_GUI_FS(8));
       RG_GUI_CreateButton(RG_GUI_JV_REPORT_CLOSE,"CLOSE",x+w-RG_GUI_S(72),y+RG_GUI_S(10),RG_GUI_S(60),RG_GUI_S(22),RG_GUI_HEADER_BG,RG_GUI_TEXT,RG_GUI_Z_BUTTON+1220);
       RG_GUI_CreateText(RG_GUI_JV_REPORT_SUM,"",x+RG_GUI_S(170),y+RG_GUI_S(48),RG_GUI_TEXT,RG_GUI_FS(8),RG_GUI_Z_TEXT+1210);
+      RG_GUI_CreateText(RG_GUI_JV_REPORT_SUM+"_LEG","SL: BE=entry  RF=risk free  TR=trailing  LP=profit locked  RD=risk reduced  RI=risk increased   |   EXIT: S&F=Set & Forget (TP/SL)  MANUAL=closed by hand",x+RG_GUI_S(12),y+RG_GUI_S(70),RG_GUI_MUTED,RG_GUI_FS(7),RG_GUI_Z_TEXT+1210);
    }
 
    datetime fd=StrToTime(g_RG_GUI_JournalReportFrom), td=StrToTime(g_RG_GUI_JournalReportTo);
@@ -6320,12 +7092,12 @@ void RG_GUI_CreateJournalReportPanel()
       if(rows[idx].partialExit!="")
       {
          if(vals[11]!="") vals[11]+=" | ";
-         vals[11]+="EXIT: ✓";
+         vals[11]+=(rows[idx].partialExit=="MANUAL" ? "MANUAL" : "S&F");
       }
       if(rows[idx].slMove!="")
       {
          if(vals[11]!="") vals[11]+=" | ";
-         vals[11]+="SL: ✓";
+         vals[11]+="SL: "+rows[idx].slMove;
       }
       if(vals[11]=="") vals[11]="-";
       vals[12]=DoubleToString(rows[idx].net,2);
@@ -6638,7 +7410,7 @@ void RG_GUI_CreateToolsPanel()
    int y=RG_GUI_GetPanelY();
    int pw=w;
 
-   int sessionH=(g_RG_GUI_SessionsOpen ? RG_GUI_S(138) : RG_GUI_S(44));
+   int sessionH=RG_GUI_ToolsSplitH()+RG_GUI_SessionsBodyH();
    int specialH=(g_RG_GUI_SpecialTimesOpen ? RG_GUI_S(396) : RG_GUI_S(48));
    int newsH=RG_GUI_S(176);
    if(!g_RG_GUI_NewsOpen) newsH=RG_GUI_S(42);
@@ -6662,7 +7434,33 @@ void RG_GUI_CreateToolsPanel()
    //=================================================
    // MARKET SESSIONS
    //=================================================
-   int sessionTop=top+RG_GUI_S(8);
+   // SPLIT MANAGEMENT: LINK of the parts of one split position.
+   RG_GUI_CreateText(
+      RG_GUI_LINK_LABEL,
+      "SPLIT MANAGEMENT",
+      x+RG_GUI_S(14),
+      top+RG_GUI_S(18),
+      RG_GUI_YELLOW,
+      RG_GUI_FS(10),
+      RG_GUI_Z_TEXT+10
+   );
+   RG_GUI_CreateButton(
+      RG_GUI_LINK_BTN,
+      "LINK PARTS",
+      x+pw-RG_GUI_S(8)-RG_GUI_S(170),
+      top+RG_GUI_S(8),
+      RG_GUI_S(170),
+      RG_GUI_S(32),
+      RG_GUI_HEADER_BG,
+      RG_GUI_TEXT,
+      RG_GUI_Z_BUTTON+800
+   );
+   ObjectSetInteger(0,RG_GUI_LINK_BTN,OBJPROP_FONTSIZE,RG_GUI_FS(9));
+   RG_GUI_UpdateLinkButton();
+
+   RG_GUI_CreateRulesCard(x,top+RG_GUI_S(50),pw);
+
+   int sessionTop=top+RG_GUI_ToolsSplitH()+RG_GUI_S(8);
    RG_GUI_CreateToolsSessionsPanel(x,sessionTop,pw);
 
    //=================================================
@@ -6671,18 +7469,37 @@ void RG_GUI_CreateToolsPanel()
    int specialTop=top+sessionH;
 
    string sec=RG_GUI_ST_SpecialTimesSectionName();
+   int masterW=RG_GUI_S(74);
+   int masterGap=RG_GUI_S(6);
    RG_GUI_CreateButton(
       sec,
       g_RG_GUI_SpecialTimesOpen ? "SPECIAL TIMES   [ - ]" : "SPECIAL TIMES   [ + ]",
       x+RG_GUI_S(8),
       specialTop+RG_GUI_S(8),
-      pw-RG_GUI_S(16),
+      pw-RG_GUI_S(16)-masterW-masterGap,
       RG_GUI_S(32),
       RG_GUI_HEADER_BG,
       RG_GUI_YELLOW,
       RG_GUI_Z_BUTTON+800
    );
    ObjectSetInteger(0,sec,OBJPROP_FONTSIZE,RG_GUI_FS(10));
+
+   // Master switch for all Special Times (single events keep their own ON/OFF).
+   bool stMasterOn=RG_SpecialTimesMasterOn();
+   string stMaster=RG_GUI_ST_MasterName();
+   RG_GUI_CreateButton(
+      stMaster,
+      stMasterOn ? "ALL ON" : "ALL OFF",
+      x+pw-RG_GUI_S(8)-masterW,
+      specialTop+RG_GUI_S(8),
+      masterW,
+      RG_GUI_S(32),
+      stMasterOn ? RG_GUI_GREEN : RG_GUI_HEADER_BG,
+      RG_GUI_TEXT,
+      RG_GUI_Z_BUTTON+800
+   );
+   ObjectSetInteger(0,stMaster,OBJPROP_FONTSIZE,RG_GUI_FS(9));
+   ObjectSetString(0,stMaster,OBJPROP_TOOLTIP,"Show / hide ALL Special Times lines at once (each event keeps its own ON/OFF)");
 
    if(g_RG_GUI_SpecialTimesOpen)
    {
@@ -7164,6 +7981,15 @@ void RG_GUI_UpdateToolsPanel()
          ObjectSetString(0,sec,OBJPROP_TEXT,"SPECIAL TIMES   [ + ]");
    }
 
+   string stMasterU=RG_GUI_ST_MasterName();
+   if(ObjectFind(0,stMasterU)>=0)
+   {
+      bool mOn=RG_SpecialTimesMasterOn();
+      ObjectSetString(0,stMasterU,OBJPROP_TEXT,mOn ? "ALL ON" : "ALL OFF");
+      ObjectSetInteger(0,stMasterU,OBJPROP_BGCOLOR,mOn ? RG_GUI_GREEN : RG_GUI_HEADER_BG);
+      ObjectSetInteger(0,stMasterU,OBJPROP_COLOR,RG_GUI_TEXT);
+   }
+
    if(g_RG_GUI_SpecialTimesOpen)
    {
       string dwn=RG_GUI_ST_DisplayWindowName();
@@ -7371,7 +8197,7 @@ bool RG_CreatePanelCore()
       
       else if(g_RG_GUI_NewsSelector==2) newsH=RG_GUI_S(286);
       else if(g_RG_GUI_NewsSelector==3) newsH=RG_GUI_S(226);
-      int sessionH=(g_RG_GUI_SessionsOpen ? RG_GUI_S(138) : RG_GUI_S(44));
+      int sessionH=RG_GUI_ToolsSplitH()+RG_GUI_SessionsBodyH();
        int toolsH=sessionH+specialH+newsH+RG_GUI_S(20);
       L.panelH=RG_GUI_HEADER_H+RG_GUI_TAB_H+RG_GUI_S(4)+toolsH+RG_GUI_S(8);
    }
@@ -7525,22 +8351,17 @@ bool RG_CreatePanelCore()
       riskMinusW+
       riskGap;
 
-   RG_GUI_CreateText(
-      RG_GUI_RISK_VALUE,
-      "",
-      rx+(riskValueW/2),
-      riskY+(riskRowH/2),
-      RG_GUI_TEXT,
-      RG_GUI_TEXT_SIZE,
-      RG_GUI_Z_TEXT
-   );
-
-   ObjectSetInteger(
-      0,
-      RG_GUI_RISK_VALUE,
-      OBJPROP_ANCHOR,
-      ANCHOR_CENTER
-   );
+   {
+      int riskEditH=RG_GUI_S(34);
+      if(riskEditH>riskRowH) riskEditH=riskRowH;
+      RG_GUI_RiskValueEdit(
+         RG_GUI_RISK_VALUE,
+         rx,
+         riskY+((riskRowH-riskEditH)/2),
+         riskValueW,
+         riskEditH
+      );
+   }
 
    rx+=
       riskValueW+
@@ -7975,8 +8796,24 @@ double RG_GUI_ClosedPL()
       start=StrToTime(StringSubstr(ds,0,8)+"01");
    }
 
+   // The closed P/L only changes when the account history changes, so the full
+   // history scan is cached (re-done when the size, period or day changes, and
+   // anyway every 10 seconds).
+   static int      cacheHistory=-1;
+   static int      cachePeriod=-1;
+   static datetime cacheStart=-1;
+   static uint     cacheTick=0;
+   static double   cacheTotal=0.0;
+
+   int historyNow=OrdersHistoryTotal();
+   int periodNow=(int)RG_RuntimePanelPLPeriod();
+
+   if(historyNow==cacheHistory && periodNow==cachePeriod && start==cacheStart &&
+      cacheTick!=0 && GetTickCount()-cacheTick<10000)
+      return(cacheTotal);
+
    double total=0.0;
-   for(int i=OrdersHistoryTotal()-1;i>=0;i--)
+   for(int i=historyNow-1;i>=0;i--)
    {
       if(!OrderSelect(i,SELECT_BY_POS,MODE_HISTORY))
          continue;
@@ -7986,6 +8823,12 @@ double RG_GUI_ClosedPL()
          continue;
       total+=OrderProfit()+OrderSwap()+OrderCommission();
    }
+
+   cacheHistory=historyNow;
+   cachePeriod=periodNow;
+   cacheStart=start;
+   cacheTick=GetTickCount();
+   cacheTotal=total;
    return(total);
 }
 
@@ -8274,6 +9117,49 @@ bool RG_GUI_PointInsidePanelHeader(int px,int py)
    );
 }
 
+// JREV2_ objects are mostly floating overlays (checklist drawer at the bottom
+// of the chart, report/description/settings popups) that must NOT follow the
+// panel. The controls that live inside the JOURNAL tab share the same prefix
+// and MUST move with the panel; they are listed here.
+bool RG_GUI_IsJournalTabObject(string name)
+{
+   string pfx=RG_GUI_JV_PREFIX;
+
+   if(StringFind(name,pfx,0)!=0)
+      return(false);
+
+   string s=StringSubstr(name,StringLen(pfx));
+
+   if(s=="ON" || s=="ENTRY_MODE" ||
+      s=="FILTER_FROM_LABEL" || s=="FILTER_TO_LABEL" ||
+      s=="REPORT_FROM" || s=="REPORT_TO" ||
+      s=="REPORT_TODAY" || s=="REPORT_WEEK" ||
+      s=="REPORT_MONTH" || s=="REPORT_ALL" ||
+      s=="REPORT" || s=="RANGE_SUM" ||
+      s=="ADD" || s=="PREV" || s=="NEXT" || s=="PG")
+      return(true);
+
+   if(StringFind(s,"SET_MODE_",0)==0)
+      return(true);
+
+   // Numbered chips: EDIT_<n> / DEL_<n>. EDIT_OK, EDIT_CANCEL and EDIT_CLEAR
+   // belong to the rename dialog and are not tab controls.
+   string tail="";
+   if(StringFind(s,"EDIT_",0)==0)
+      tail=StringSubstr(s,5);
+   else if(StringFind(s,"DEL_",0)==0)
+      tail=StringSubstr(s,4);
+
+   if(StringLen(tail)>0)
+   {
+      int ch=StringGetChar(tail,0);
+      if(ch>='0' && ch<='9')
+         return(true);
+   }
+
+   return(false);
+}
+
 void RG_GUI_MovePanelObjects(int dx,int dy)
 {
    for(int i=ObjectsTotal()-1;i>=0;i--)
@@ -8295,9 +9181,11 @@ void RG_GUI_MovePanelObjects(int dx,int dy)
       if(StringFind(name,RG_NEWS_OBJ_PREFIX,0)==0)
          continue;
 
-      // Journal checklist is a fixed bottom drawer. It must not move with
-      // the draggable main panel.
-      if(StringFind(name,RG_GUI_JV_PREFIX,0)==0)
+      // Journal checklist is a fixed bottom drawer and the journal popups
+      // are overlays: they must not move with the draggable main panel.
+      // The controls inside the JOURNAL tab share that prefix and do move.
+      if(StringFind(name,RG_GUI_JV_PREFIX,0)==0 &&
+         !RG_GUI_IsJournalTabObject(name))
          continue;
 
       if(ObjectFind(0,name)<0)

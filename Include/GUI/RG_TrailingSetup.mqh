@@ -2,6 +2,7 @@
 #define __RG_TRAILING_SETUP_MQH__
 
 #include <Trade/RG_Trailing.mqh>
+#include <Trade/RG_SplitCore.mqh>
 
 #define RG_TS_PREFIX       "RG_TS_"
 #define RG_TS_BG           RG_TS_PREFIX+"BG"
@@ -26,7 +27,13 @@
 #define RG_TS_BUFFER       RG_TS_PREFIX+"BUFFER"
 #define RG_TS_OK           RG_TS_PREFIX+"OK"
 #define RG_TS_CANCEL       RG_TS_PREFIX+"CANCEL"
+#define RG_TS_HDR          RG_TS_PREFIX+"HDR"
+#define RG_TS_HINT2        RG_TS_PREFIX+"HINT2"
+#define RG_TS_HINT3        RG_TS_PREFIX+"HINT3"
 #define RG_TS_FONT         "Times New Roman"
+
+// HAMI10zL: the dialog uses the panel palette (RG_PAL_*), flat navy cards and the
+// same button colours as the main panel (blue / green / red), not grey + lime.
 
 int g_RG_TS_Ticket=0;
 ENUM_RG_TRAILING_METHOD g_RG_TS_Method=RG_TRAILING_DISTANCE;
@@ -53,6 +60,9 @@ void RG_TrailingSetupClose()
    names[17]=RG_TS_BUFFER;
    for(int i=0;i<18;i++) RG_TS_Delete(names[i]);
    RG_TS_Delete(RG_TS_OK); RG_TS_Delete(RG_TS_CANCEL);
+   RG_TS_Delete(RG_TS_HDR);
+   RG_TS_Delete(RG_TS_HINT2);
+   RG_TS_Delete(RG_TS_HINT3);
    RG_TS_Delete(RG_TS_START_PLUS);
    RG_TS_Delete(RG_TS_DIST_PLUS);
    RG_TS_Delete(RG_TS_METHOD+"_L");
@@ -76,7 +86,7 @@ bool RG_TS_Button(string name,string text,int x,int y,int w,int h,color bg,color
    ObjectSetInteger(0,name,OBJPROP_FONTSIZE,10);
    ObjectSetInteger(0,name,OBJPROP_BGCOLOR,bg);
    ObjectSetInteger(0,name,OBJPROP_COLOR,fg);
-   ObjectSetInteger(0,name,OBJPROP_BORDER_COLOR,clrDimGray);
+   ObjectSetInteger(0,name,OBJPROP_BORDER_COLOR,(bg==RG_PAL_CARD_ALT ? RG_PAL_BORDER : RG_GUI_ButtonBorder(bg)));
    ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
    ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
    ObjectSetInteger(0,name,OBJPROP_ZORDER,65000);
@@ -130,99 +140,125 @@ void RG_TS_ClearDynamic()
    RG_TS_Delete(RG_TS_MA_METHOD);
    RG_TS_Delete(RG_TS_MA_METHOD+"_L");
    RG_TS_Delete(RG_TS_BUFFER);
+   RG_TS_Delete(RG_TS_HINT2);
+   RG_TS_Delete(RG_TS_HINT3);
    RG_TS_Delete(RG_TS_METHOD+"_L");
+}
+
+// HAMI10zN: compact dialog (was 800 x 380..500). Shorter row labels, hint texts
+// split into short lines, tighter rows.
+int RG_TS_Width()
+{
+   return(480);
 }
 
 int RG_TS_HeightForMethod()
 {
-   if(g_RG_TS_Method==RG_TRAILING_DISTANCE) return(380);
-   if(g_RG_TS_Method==RG_TRAILING_CANDLE)   return(420);
-   if(g_RG_TS_Method==RG_TRAILING_MOVING)   return(500);
-   if(g_RG_TS_Method==RG_TRAILING_FRACTAL)  return(450);
-   return(380);
+   if(g_RG_TS_Method==RG_TRAILING_DISTANCE) return(262);
+   if(g_RG_TS_Method==RG_TRAILING_CANDLE)   return(318);
+   if(g_RG_TS_Method==RG_TRAILING_MOVING)   return(380);
+   if(g_RG_TS_Method==RG_TRAILING_FRACTAL)  return(318);
+   return(262);
 }
 
 void RG_TS_Refresh()
 {
    int x=(int)ObjectGetInteger(0,RG_TS_BG,OBJPROP_XDISTANCE);
    int y=(int)ObjectGetInteger(0,RG_TS_BG,OBJPROP_YDISTANCE);
-   int w=800;
+   int w=RG_TS_Width();
    int h=RG_TS_HeightForMethod();
 
-   // Keep the requested fixed width/height for the selected method.
    ObjectSetInteger(0,RG_TS_BG,OBJPROP_XSIZE,w);
    ObjectSetInteger(0,RG_TS_BG,OBJPROP_YSIZE,h);
 
    RG_TS_ClearDynamic();
 
-   // Fixed, generous columns.  Labels never share the area occupied by the
-   // numeric controls, so long text cannot enter the window border.
-   int lx=x+24;
-   int labelW=235;
-   int controlX=x+270;
-   int controlW=300;
-   int valueX=x+380;
-   int valueW=70;
-   int unitX=x+455;
-   int unitW=70;
-   int minusX=x+270;
-   int plusX=x+w-64;
+   int lx=x+18;
+   int labelW=176;
+   int controlX=x+200;
+   int controlW=262;
+   int btnW=34;
+   int valueX=controlX+48;
+   int unitX=controlX+130;
+   int plusX=controlX+controlW-btnW;
+   int minusX=controlX;
+   int rowH=32;
+
+   // Title bar (same navy as the panel header).
+   RG_TS_Delete(RG_TS_HDR);
+   if(ObjectCreate(0,RG_TS_HDR,OBJ_RECTANGLE_LABEL,0,0,0))
+   {
+      ObjectSetInteger(0,RG_TS_HDR,OBJPROP_CORNER,CORNER_LEFT_UPPER);
+      ObjectSetInteger(0,RG_TS_HDR,OBJPROP_XDISTANCE,x+1);
+      ObjectSetInteger(0,RG_TS_HDR,OBJPROP_YDISTANCE,y+1);
+      ObjectSetInteger(0,RG_TS_HDR,OBJPROP_XSIZE,w-2);
+      ObjectSetInteger(0,RG_TS_HDR,OBJPROP_YSIZE,40);
+      ObjectSetInteger(0,RG_TS_HDR,OBJPROP_BGCOLOR,RG_PAL_HEADER);
+      ObjectSetInteger(0,RG_TS_HDR,OBJPROP_BORDER_TYPE,BORDER_FLAT);
+      ObjectSetInteger(0,RG_TS_HDR,OBJPROP_BORDER_COLOR,RG_PAL_HEADER);
+      ObjectSetInteger(0,RG_TS_HDR,OBJPROP_SELECTABLE,false);
+      ObjectSetInteger(0,RG_TS_HDR,OBJPROP_HIDDEN,true);
+      ObjectSetInteger(0,RG_TS_HDR,OBJPROP_ZORDER,65000);
+   }
 
    string title="TRAILING SETUP | #"+IntegerToString(g_RG_TS_Ticket);
-   RG_TS_Label(RG_TS_TITLE,title,lx,y+14,w-48,30,12,clrWhite);
+   RG_TS_Label(RG_TS_TITLE,title,lx,y+8,w-36,28,11,RG_PAL_ACCENT_LIGHT);
 
-   RG_TS_Label(RG_TS_METHOD+"_L","Trailing method",lx,y+58,labelW,26,10,clrSilver);
-   RG_TS_Button(RG_TS_METHOD,RG_TS_MethodText(),controlX,y+53,controlW,34,clrBlack,clrWhite);
+   // Row 1: method
+   RG_TS_Label(RG_TS_METHOD+"_L","Method",lx,y+56,labelW,24,10,RG_PAL_TEXT);
+   RG_TS_Button(RG_TS_METHOD,RG_TS_MethodText(),controlX,y+52,controlW,rowH,RG_PAL_CARD_ALT,RG_PAL_TEXT);
 
-   // Common start-after-RF row.
-   RG_TS_Label(RG_TS_START_L,"Start after RF (pips)",lx,y+112,labelW,26,10,clrSilver);
-   RG_TS_Button(RG_TS_START_M,"-",minusX,y+107,36,34,clrBlack,clrWhite);
-   RG_TS_Label(RG_TS_START_V,DoubleToString(g_RG_TS_Start,0),valueX,y+112,valueW,26,10,clrWhite);
-   RG_TS_Label(RG_TS_START_P,"pips",unitX,y+112,unitW,26,9,clrSilver);
-   RG_TS_Button(RG_TS_START_PLUS,"+",plusX,y+107,36,34,clrBlack,clrWhite);
+   // Row 2: start after RF
+   RG_TS_Label(RG_TS_START_L,"Start after RF",lx,y+100,labelW,24,10,RG_PAL_TEXT);
+   RG_TS_Button(RG_TS_START_M,"-",minusX,y+96,btnW,rowH,RG_PAL_CARD_ALT,RG_PAL_TEXT);
+   RG_TS_Label(RG_TS_START_V,DoubleToString(g_RG_TS_Start,0),valueX,y+100,60,24,10,RG_PAL_TEXT);
+   RG_TS_Label(RG_TS_START_P,"pips",unitX,y+101,50,24,9,RG_PAL_MUTED);
+   RG_TS_Button(RG_TS_START_PLUS,"+",plusX,y+96,btnW,rowH,RG_PAL_CARD_ALT,RG_PAL_TEXT);
 
    if(g_RG_TS_Method==RG_TRAILING_DISTANCE)
    {
-      RG_TS_Label(RG_TS_DIST_L,"Trailing distance (pips)",lx,y+166,labelW,26,10,clrSilver);
-      RG_TS_Button(RG_TS_DIST_M,"-",minusX,y+161,36,34,clrBlack,clrWhite);
-      RG_TS_Label(RG_TS_DIST_V,DoubleToString(g_RG_TS_Distance,0),valueX,y+166,valueW,26,10,clrWhite);
-      RG_TS_Label(RG_TS_DIST_P,"pips",unitX,y+166,unitW,26,9,clrSilver);
-      RG_TS_Button(RG_TS_DIST_PLUS,"+",plusX,y+161,36,34,clrBlack,clrWhite);
-      RG_TS_Label(RG_TS_BUFFER,"SL follows live price at the selected distance",lx,y+220,w-48,26,9,clrSilver);
+      RG_TS_Label(RG_TS_DIST_L,"Distance",lx,y+144,labelW,24,10,RG_PAL_TEXT);
+      RG_TS_Button(RG_TS_DIST_M,"-",minusX,y+140,btnW,rowH,RG_PAL_CARD_ALT,RG_PAL_TEXT);
+      RG_TS_Label(RG_TS_DIST_V,DoubleToString(g_RG_TS_Distance,0),valueX,y+144,60,24,10,RG_PAL_TEXT);
+      RG_TS_Label(RG_TS_DIST_P,"pips",unitX,y+145,50,24,9,RG_PAL_MUTED);
+      RG_TS_Button(RG_TS_DIST_PLUS,"+",plusX,y+140,btnW,rowH,RG_PAL_CARD_ALT,RG_PAL_TEXT);
+      RG_TS_Label(RG_TS_BUFFER,"SL follows the live price at this distance",lx,y+184,w-36,22,9,RG_PAL_MUTED);
    }
    else
    {
-      RG_TS_Label(RG_TS_TF_L,"Reference timeframe",lx,y+166,labelW,26,10,clrSilver);
-      RG_TS_Button(RG_TS_TF,RG_TrailingTimeframeName(g_RG_TS_TF),controlX,y+161,controlW,34,clrBlack,clrWhite);
+      RG_TS_Label(RG_TS_TF_L,"Timeframe",lx,y+144,labelW,24,10,RG_PAL_TEXT);
+      RG_TS_Button(RG_TS_TF,RG_TrailingTimeframeName(g_RG_TS_TF),controlX,y+140,controlW,rowH,RG_PAL_CARD_ALT,RG_PAL_TEXT);
 
       if(g_RG_TS_Method==RG_TRAILING_CANDLE)
       {
-         RG_TS_Label(RG_TS_BUFFER,"Normal reference: candle before the last closed candle; exception on new adverse extreme",lx,y+220,w-48,26,9,clrSilver);
-         RG_TS_Label(RG_TS_TF_L,"BUY: Low - 5 pips | SELL: High + 5 pips",lx,y+252,w-48,26,9,clrSilver);
+         RG_TS_Label(RG_TS_BUFFER,"Reference: the candle before the last closed",lx,y+188,w-36,22,9,RG_PAL_MUTED);
+         RG_TS_Label(RG_TS_HINT2,"Exception: a new adverse extreme",lx,y+210,w-36,22,9,RG_PAL_MUTED);
+         RG_TS_Label(RG_TS_HINT3,"BUY: Low - 5 pips  |  SELL: High + 5 pips",lx,y+232,w-36,22,9,RG_PAL_MUTED);
       }
       else if(g_RG_TS_Method==RG_TRAILING_MOVING)
       {
-         RG_TS_Label(RG_TS_MAP_V+"_L","MA period",lx,y+220,labelW,26,10,clrSilver);
-         RG_TS_Button(RG_TS_MAP_M,"-",minusX,y+215,36,34,clrBlack,clrWhite);
-         RG_TS_Label(RG_TS_MAP_V,IntegerToString(g_RG_TS_MAPeriod),valueX,y+220,valueW,26,10,clrWhite);
-         RG_TS_Button(RG_TS_MAP_P,"+",plusX,y+215,36,34,clrBlack,clrWhite);
+         RG_TS_Label(RG_TS_MAP_V+"_L","MA period",lx,y+188,labelW,24,10,RG_PAL_TEXT);
+         RG_TS_Button(RG_TS_MAP_M,"-",minusX,y+184,btnW,rowH,RG_PAL_CARD_ALT,RG_PAL_TEXT);
+         RG_TS_Label(RG_TS_MAP_V,IntegerToString(g_RG_TS_MAPeriod),valueX,y+188,60,24,10,RG_PAL_TEXT);
+         RG_TS_Button(RG_TS_MAP_P,"+",plusX,y+184,btnW,rowH,RG_PAL_CARD_ALT,RG_PAL_TEXT);
 
-         RG_TS_Label(RG_TS_MA_METHOD+"_L","MA type",lx,y+274,labelW,26,10,clrSilver);
-         RG_TS_Button(RG_TS_MA_METHOD,RG_TrailingMAMethodName(g_RG_TS_MAMethod),controlX,y+269,controlW,34,clrBlack,clrWhite);
+         RG_TS_Label(RG_TS_MA_METHOD+"_L","MA type",lx,y+232,labelW,24,10,RG_PAL_TEXT);
+         RG_TS_Button(RG_TS_MA_METHOD,RG_TrailingMAMethodName(g_RG_TS_MAMethod),controlX,y+228,controlW,rowH,RG_PAL_CARD_ALT,RG_PAL_TEXT);
 
-         RG_TS_Label(RG_TS_BUFFER,"BUY: Close below MA -> SL at Low - 1 pip",lx,y+328,w-48,26,9,clrSilver);
-         RG_TS_Label(RG_TS_TF_L,"SELL: Close above MA -> SL at High + 1 pip",lx,y+360,w-48,26,9,clrSilver);
+         RG_TS_Label(RG_TS_BUFFER,"BUY: close below MA -> SL at Low - 1 pip",lx,y+276,w-36,22,9,RG_PAL_MUTED);
+         RG_TS_Label(RG_TS_HINT2,"SELL: close above MA -> SL at High + 1 pip",lx,y+298,w-36,22,9,RG_PAL_MUTED);
       }
       else if(g_RG_TS_Method==RG_TRAILING_FRACTAL)
       {
-         // Fractal has no MA period/type controls.
-         RG_TS_Label(RG_TS_BUFFER,"Wait for a confirmed fractal",lx,y+220,w-48,26,9,clrSilver);
-         RG_TS_Label(RG_TS_TF_L,"BUY: below confirmed Low | SELL: above confirmed High",lx,y+252,w-48,26,9,clrSilver);
+         RG_TS_Label(RG_TS_BUFFER,"Waits for a confirmed fractal",lx,y+188,w-36,22,9,RG_PAL_MUTED);
+         RG_TS_Label(RG_TS_HINT2,"BUY: below the confirmed Low",lx,y+210,w-36,22,9,RG_PAL_MUTED);
+         RG_TS_Label(RG_TS_HINT3,"SELL: above the confirmed High",lx,y+232,w-36,22,9,RG_PAL_MUTED);
       }
    }
 
-   RG_TS_Button(RG_TS_CANCEL,"CANCEL",x+24,y+h-54,270,36,clrTomato,clrBlack);
-   RG_TS_Button(RG_TS_OK,"APPLY & ARM",x+w-294,y+h-54,270,36,clrLime,clrBlack);
+   int bw=(w-36-12)/2;
+   RG_TS_Button(RG_TS_CANCEL,"CANCEL",x+18,y+h-46,bw,34,RG_PAL_RED,clrWhite);
+   RG_TS_Button(RG_TS_OK,"APPLY & ARM",x+18+bw+12,y+h-46,bw,34,RG_PAL_GREEN,clrWhite);
    ChartRedraw();
 }
 
@@ -237,7 +273,7 @@ bool RG_TrailingSetupOpen(int ticket)
 
    // Position the modal setup window away from the main panel.
    // Prefer the right side, then left, then below/above as space permits.
-   int w=800;
+   int w=RG_TS_Width();
    int h=RG_TS_HeightForMethod();
    int gap=18;
    int chartW=(int)ChartGetInteger(0,CHART_WIDTH_IN_PIXELS,0);
@@ -270,8 +306,9 @@ bool RG_TrailingSetupOpen(int ticket)
    ObjectSetInteger(0,RG_TS_BG,OBJPROP_YDISTANCE,y);
    ObjectSetInteger(0,RG_TS_BG,OBJPROP_XSIZE,w);
    ObjectSetInteger(0,RG_TS_BG,OBJPROP_YSIZE,h);
-   ObjectSetInteger(0,RG_TS_BG,OBJPROP_BGCOLOR,C'28,28,28');
-   ObjectSetInteger(0,RG_TS_BG,OBJPROP_BORDER_COLOR,clrDimGray);
+   ObjectSetInteger(0,RG_TS_BG,OBJPROP_BGCOLOR,RG_PAL_BG);
+   ObjectSetInteger(0,RG_TS_BG,OBJPROP_BORDER_TYPE,BORDER_FLAT);
+   ObjectSetInteger(0,RG_TS_BG,OBJPROP_BORDER_COLOR,RG_PAL_BORDER);
    ObjectSetInteger(0,RG_TS_BG,OBJPROP_SELECTABLE,false);
    ObjectSetInteger(0,RG_TS_BG,OBJPROP_HIDDEN,true);
    ObjectSetInteger(0,RG_TS_BG,OBJPROP_ZORDER,64999);
@@ -351,8 +388,20 @@ bool RG_TrailingSetupHandleClick(string name)
    }
    if(name==RG_TS_OK)
    {
-      RG_TrailingSetConfig(g_RG_TS_Ticket,g_RG_TS_Method,g_RG_TS_Start,g_RG_TS_Distance,g_RG_TS_TF,g_RG_TS_MAPeriod,g_RG_TS_MAMethod);
-      RG_SetTrailingEnabled(g_RG_TS_Ticket,true);
+      int tsTickets[];
+      int tsN=1;
+      ArrayResize(tsTickets,1);
+      tsTickets[0]=g_RG_TS_Ticket;
+
+      // LINK ON: the same trailing is armed on every open part of the SET.
+      if(RG_SplitLinkEnabled())
+         tsN=RG_SplitGroupOpenTickets(g_RG_TS_Ticket,tsTickets);
+
+      for(int tsi=0;tsi<tsN;tsi++)
+      {
+         RG_TrailingSetConfig(tsTickets[tsi],g_RG_TS_Method,g_RG_TS_Start,g_RG_TS_Distance,g_RG_TS_TF,g_RG_TS_MAPeriod,g_RG_TS_MAMethod);
+         RG_SetTrailingEnabled(tsTickets[tsi],true);
+      }
       RG_TrailingSetupClose();
       return(true);
    }

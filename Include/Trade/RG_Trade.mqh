@@ -9,6 +9,40 @@
 #include <Trade/RG_MultiTP.mqh>
 
 //====================================================
+// HAMI10zL: SET timing + short wait instead of blind Sleep()
+//
+// MT4 freezes the whole terminal while the EA is inside a trade call. A SET
+// with 3 parts used to do 3 x (OrderSend + Sleep(300) + OrderModify). The blind
+// sleeps are replaced by a wait that ends as soon as the new order can be
+// selected, and the time of every phase is measured (HAMI PERF SET ...).
+//====================================================
+uint g_RG_PerfSendMs=0;
+uint g_RG_PerfWaitMs=0;
+uint g_RG_PerfProtectMs=0;
+
+void RG_PerfResetSet()
+{
+   g_RG_PerfSendMs=0;
+   g_RG_PerfWaitMs=0;
+   g_RG_PerfProtectMs=0;
+}
+
+void RG_WaitOrderVisible(int ticket)
+{
+   uint t0=GetTickCount();
+
+   for(int w=0;w<25;w++)
+   {
+      if(OrderSelect(ticket,SELECT_BY_TICKET))
+         break;
+
+      Sleep(20);
+   }
+
+   g_RG_PerfWaitMs+=GetTickCount()-t0;
+}
+
+//====================================================
 // Modify Order
 //====================================================
 
@@ -155,6 +189,26 @@ bool RG_ApplyInitialProtection(int ticket)
    return(RG_ApplyInitialProtectionEx(ticket,-1));
 }
 
+// SL / TP of a new order, timed, with ONE retry (a transient busy / requote
+// error must not leave the position without its stop).
+bool RG_ProtectNewOrder(int ticket,int tpPointsOverride)
+{
+   uint t0=GetTickCount();
+
+   bool ok=RG_ApplyInitialProtectionEx(ticket,tpPointsOverride);
+
+   if(!ok)
+   {
+      Sleep(150);
+      RefreshRates();
+      ok=RG_ApplyInitialProtectionEx(ticket,tpPointsOverride);
+   }
+
+   g_RG_PerfProtectMs+=GetTickCount()-t0;
+
+   return(ok);
+}
+
 //====================================================
 // BUY
 //====================================================
@@ -173,6 +227,8 @@ int RG_SendBuyOrder()
       return(-1);
 
    ResetLastError();
+
+   uint sendT0=GetTickCount();
 
    int ticket=
       OrderSend(
@@ -199,9 +255,10 @@ int RG_SendBuyOrder()
       return(-1);
    }
 
-   Sleep(500);
+   g_RG_PerfSendMs+=GetTickCount()-sendT0;
+   RG_WaitOrderVisible(ticket);
 
-   if(!RG_ApplyInitialProtection(ticket))
+   if(!RG_ProtectNewOrder(ticket,-1))
    {
       Print(
          "HAMI BUY protection failed. Ticket=",
@@ -231,6 +288,8 @@ int RG_SendSellOrder()
 
    ResetLastError();
 
+   uint sendT0=GetTickCount();
+
    int ticket=
       OrderSend(
          Symbol(),
@@ -256,9 +315,10 @@ int RG_SendSellOrder()
       return(-1);
    }
 
-   Sleep(500);
+   g_RG_PerfSendMs+=GetTickCount()-sendT0;
+   RG_WaitOrderVisible(ticket);
 
-   if(!RG_ApplyInitialProtection(ticket))
+   if(!RG_ProtectNewOrder(ticket,-1))
    {
       Print(
          "HAMI SELL protection failed. Ticket=",
@@ -327,6 +387,8 @@ int RG_SendMarketSplit(int direction)
 
       ResetLastError();
 
+      uint sendT0=GetTickCount();
+
       int ticket=
          OrderSend(
             Symbol(),
@@ -353,9 +415,14 @@ int RG_SendMarketSplit(int direction)
          continue;
       }
 
-      Sleep(300);
+      g_RG_PerfSendMs+=GetTickCount()-sendT0;
 
-      if(!RG_ApplyInitialProtectionEx(ticket,RG_RuntimeTPPoints(levels[i])))
+      // HAMI10zF: remember the group of this ticket (survives a partial close).
+      RG_SplitRegSet(ticket,gid,levels[i]);
+
+      RG_WaitOrderVisible(ticket);
+
+      if(!RG_ProtectNewOrder(ticket,RG_RuntimeTPPoints(levels[i])))
       {
          Print(
             "HAMI split protection failed. Ticket=",

@@ -5,8 +5,9 @@
 // RiskGuard Journal - J-02 Rev2
 // Journal is optional. When ON, a pre-trade Journal
 // Checklist opens with each BUY/SELL Preview.
-// SET never blocks a trade. The checklist is recorded
-// as a snapshot with the resulting order.
+// In BEFORE mode SET is blocked until the checklist is filled in
+// (RG_JournalChecklistMissing); in AFTER mode SET never blocks. The checklist
+// is recorded as a snapshot with the resulting order.
 //====================================================
 
 #define RG_JOURNAL_FOLDER "RiskGuard\\Journal"
@@ -97,6 +98,9 @@ struct RG_JournalHistoryCacheItem
    int groupFragments;
    int canonicalTicket;
    int splitGid;          // "RG G<id> T<n>": orders opened by ONE SET (parts of one trade)
+   int splitLevel;        // n of "T<n>" (0 = unknown)
+   int linkTicket;        // ticket in a "to #..." comment (partially closed part), 0 = none
+   int fromTicket;        // ticket in a "from #..." comment (remainder of a partial close), 0 = none
 };
 RG_JournalHistoryCacheItem g_RG_JournalHistoryCache[];
 int g_RG_JournalHistoryHash[65536];
@@ -167,6 +171,7 @@ bool RG_JournalEnsureHistoryCache()
    if(g_RG_JournalHistoryCacheTotal==total && ArraySize(g_RG_JournalHistoryCache)==total) return(true);
    if(g_RG_JournalHistoryCacheBuilding) return(false);
    g_RG_JournalHistoryCacheBuilding=true;
+   uint cacheT0=GetTickCount();
    ArrayInitialize(g_RG_JournalHistoryHash,0);
    ArrayResize(g_RG_JournalHistoryCache,total);
    for(int i=0;i<total;i++)
@@ -180,6 +185,9 @@ bool RG_JournalEnsureHistoryCache()
       g_RG_JournalHistoryCache[i].groupFragments=0;
       g_RG_JournalHistoryCache[i].canonicalTicket=0;
       g_RG_JournalHistoryCache[i].splitGid=0;
+      g_RG_JournalHistoryCache[i].splitLevel=0;
+      g_RG_JournalHistoryCache[i].linkTicket=0;
+      g_RG_JournalHistoryCache[i].fromTicket=0;
       if(!OrderSelect(i,SELECT_BY_POS,MODE_HISTORY)) continue;
       g_RG_JournalHistoryCache[i].ticket=OrderTicket();
       g_RG_JournalHistoryCache[i].symbol=OrderSymbol();
@@ -187,16 +195,91 @@ bool RG_JournalEnsureHistoryCache()
       g_RG_JournalHistoryCache[i].magic=OrderMagicNumber();
       g_RG_JournalHistoryCache[i].openTime=OrderOpenTime();
       g_RG_JournalHistoryCache[i].openPrice=OrderOpenPrice();
-      {
-         int splitG=0; int splitL=0;
-         if(RG_SplitParse(OrderComment(),splitG,splitL))
-            g_RG_JournalHistoryCache[i].splitGid=splitG;
-      }
       g_RG_JournalHistoryCache[i].closeTime=OrderCloseTime();
       g_RG_JournalHistoryCache[i].lots=OrderLots();
       g_RG_JournalHistoryCache[i].net=OrderProfit()+OrderSwap()+OrderCommission();
       g_RG_JournalHistoryCache[i].hasMetaFile=FileIsExist(RG_JOURNAL_FOLDER+"\\Meta_"+IntegerToString(OrderTicket())+".csv");
       RG_JournalHistoryHashInsert(OrderTicket(),i);
+      {
+         // Last in the loop body: RG_SplitParse may follow a "from #" chain and
+         // re-selects orders (the selection is restored by ticket).
+         string cmt=OrderComment();
+         g_RG_JournalHistoryCache[i].linkTicket=RG_SplitLinkedTicket(cmt,false);
+         g_RG_JournalHistoryCache[i].fromTicket=RG_SplitLinkedTicket(cmt,true);
+         int splitG=0; int splitL=0;
+         if(RG_SplitParse(cmt,splitG,splitL))
+         {
+            g_RG_JournalHistoryCache[i].splitGid=splitG;
+            g_RG_JournalHistoryCache[i].splitLevel=splitL;
+         }
+      }
+   }
+   // HAMI10zF: OLD partial closes (made before the ticket registry existed)
+   // lost the SET tag on the whole chain. Attach such a part to the SET that
+   // was opened within 5 seconds with the same symbol / direction / magic,
+   // but ONLY when exactly one level (1..3) of that SET is missing - then the
+   // part must be that level. Ambiguous cases stay separate trades.
+   for(int i=0;i<total;i++)
+   {
+      if(g_RG_JournalHistoryCache[i].ticket<=0 || g_RG_JournalHistoryCache[i].splitGid>0) continue;
+      if(g_RG_JournalHistoryCache[i].linkTicket<=0 && g_RG_JournalHistoryCache[i].fromTicket<=0) continue;
+      int candGid=0;
+      int usedMask=0;
+      bool ambiguous=false;
+      for(int j=0;j<total;j++)
+      {
+         if(j==i || g_RG_JournalHistoryCache[j].ticket<=0 || g_RG_JournalHistoryCache[j].splitGid<=0) continue;
+         if(g_RG_JournalHistoryCache[j].symbol!=g_RG_JournalHistoryCache[i].symbol ||
+            g_RG_JournalHistoryCache[j].type!=g_RG_JournalHistoryCache[i].type ||
+            g_RG_JournalHistoryCache[j].magic!=g_RG_JournalHistoryCache[i].magic) continue;
+         long dtOpen=(long)g_RG_JournalHistoryCache[j].openTime-(long)g_RG_JournalHistoryCache[i].openTime;
+         if(dtOpen<-5 || dtOpen>5) continue;
+         int gj=g_RG_JournalHistoryCache[j].splitGid;
+         if(candGid==0) candGid=gj;
+         else if(candGid!=gj) { ambiguous=true; break; }
+         int lvUsed=g_RG_JournalHistoryCache[j].splitLevel;
+         if(lvUsed>=1 && lvUsed<=3) usedMask|=(1<<lvUsed);
+      }
+      if(ambiguous || candGid==0) continue;
+      int missingLevel=0;
+      int missingCount=0;
+      for(int lvTry=1;lvTry<=3;lvTry++)
+      {
+         if((usedMask&(1<<lvTry))==0)
+         {
+            missingLevel=lvTry;
+            missingCount++;
+         }
+      }
+      if(missingCount!=1) continue;
+      g_RG_JournalHistoryCache[i].splitGid=candGid;
+      g_RG_JournalHistoryCache[i].splitLevel=missingLevel;
+   }
+   // HAMI10zD: the closed part of a partial close may carry "to #<new ticket>"
+   // instead of the SET tag. Pass the SET to / from the linked ticket.
+   for(int pass=0;pass<4;pass++)
+   {
+      bool changedGid=false;
+      for(int i=0;i<total;i++)
+      {
+         int lt=g_RG_JournalHistoryCache[i].linkTicket;
+         if(lt<=0 || g_RG_JournalHistoryCache[i].ticket<=0) continue;
+         int j=RG_JournalHistoryFind(lt);
+         if(j<0) continue;
+         if(g_RG_JournalHistoryCache[i].splitGid==0 && g_RG_JournalHistoryCache[j].splitGid>0)
+         {
+            g_RG_JournalHistoryCache[i].splitGid=g_RG_JournalHistoryCache[j].splitGid;
+            g_RG_JournalHistoryCache[i].splitLevel=g_RG_JournalHistoryCache[j].splitLevel;
+            changedGid=true;
+         }
+         else if(g_RG_JournalHistoryCache[j].splitGid==0 && g_RG_JournalHistoryCache[i].splitGid>0)
+         {
+            g_RG_JournalHistoryCache[j].splitGid=g_RG_JournalHistoryCache[i].splitGid;
+            g_RG_JournalHistoryCache[j].splitLevel=g_RG_JournalHistoryCache[i].splitLevel;
+            changedGid=true;
+         }
+      }
+      if(!changedGid) break;
    }
    // Each root collects only matching fragments. Cheap immutable-field checks
    // reject almost all pairs before metadata is read.
@@ -230,6 +313,9 @@ bool RG_JournalEnsureHistoryCache()
    }
    g_RG_JournalHistoryCacheTotal=total;
    g_RG_JournalHistoryCacheBuilding=false;
+   uint cacheMs=GetTickCount()-cacheT0;
+   if(cacheMs>=100)
+      Print("HAMI PERF journal history cache: ",IntegerToString(total)," history orders, ",IntegerToString((int)cacheMs)," ms");
    return(true);
 }
 
@@ -500,8 +586,54 @@ void RG_JournalChecklistReset()
    g_RG_JournalPreviewRR=false; g_RG_JournalPreviewVolume=false; g_RG_JournalPreviewSL=false; g_RG_JournalPreviewTP=false;
 }
 
+// HAMI10zM: BEFORE mode + Journal ON = the trade is NOT opened until the Entry
+// Journal Checklist is filled in. "Filled" = at least one entry chosen in EVERY
+// section that has entries to choose from (Conditions, Pattern, Trigger,
+// Timeframe). The four confirmation boxes (R/R, Volume, SL, TP) stay optional:
+// they are recorded as Y / N. Returns "" when SET may go on, otherwise the names
+// of the sections that are still empty.
+bool g_RG_JournalForceOpen=false;   // checklist kept open after a blocked SET
+
+string RG_JournalChecklistMissing()
+{
+   if(!g_RG_JournalEnabled || g_RG_JournalEntryMode!=0 || !g_RG_JournalPreviewOpen)
+      return("");
+
+   string miss="";
+   bool any=false;
+   int i;
+
+   if(g_RG_JournalConditionCount>0)
+   {
+      any=false;
+      for(i=0;i<g_RG_JournalConditionCount;i++) if(g_RG_JournalPreviewConditions[i]) { any=true; break; }
+      if(!any) miss+="Conditions";
+   }
+
+   if(g_RG_JournalPatternCount>0)
+   {
+      any=false;
+      for(i=0;i<g_RG_JournalPatternCount;i++) if(g_RG_JournalPreviewPatterns[i]) { any=true; break; }
+      if(!any) { if(miss!="") miss+=", "; miss+="Pattern"; }
+   }
+
+   if(g_RG_JournalTriggerCount>0)
+   {
+      any=false;
+      for(i=0;i<g_RG_JournalTriggerCount;i++) if(g_RG_JournalPreviewTriggers[i]) { any=true; break; }
+      if(!any) { if(miss!="") miss+=", "; miss+="Trigger"; }
+   }
+
+   any=false;
+   for(i=0;i<9;i++) if(g_RG_JournalPreviewTFs[i]) { any=true; break; }
+   if(!any) { if(miss!="") miss+=", "; miss+="Timeframe"; }
+
+   return(miss);
+}
+
 void RG_JournalBeginPreview(int direction)
 {
+   g_RG_JournalForceOpen=false;
    RG_JournalChecklistReset();
    g_RG_JournalPreviewDirection=direction;
    g_RG_JournalPreviewOpen=(g_RG_JournalEnabled && g_RG_JournalEntryMode==0);
@@ -530,7 +662,7 @@ int RG_JournalFinishAfterEntry(bool saveSelection)
    g_RG_JournalPreviewOpen=false;
    return(ticket);
 }
-void RG_JournalEndPreview(){ g_RG_JournalPreviewOpen=false; }
+void RG_JournalEndPreview(){ g_RG_JournalPreviewOpen=false; g_RG_JournalForceOpen=false; }
 bool RG_JournalPreviewIsOpen(){ return(g_RG_JournalPreviewOpen); }
 
 void RG_JournalToggleCondition(int i){ if(i>=0&&i<g_RG_JournalConditionCount) g_RG_JournalPreviewConditions[i]=!g_RG_JournalPreviewConditions[i]; }
@@ -635,7 +767,163 @@ void RG_JournalAttachEntryMeta(int ticket,double entry,double sl,double tp,doubl
    FileClose(h);
 }
 
+// HAMI10zH: Journal.csv is parsed ONCE into an in-memory per-ticket index.
+// Before, every history order without a Meta_<ticket>.csv file re-opened and
+// scanned the WHOLE Journal.csv (history x journal size = 18 s at startup with
+// 1472 orders). The index follows the file size (checked at most once a
+// second), so rows appended later are picked up. Same rules as the scan.
+#define RG_JMI_CAP 16384
+
+int    g_RG_JMI_Ticket[RG_JMI_CAP];
+string g_RG_JMI_Pattern[RG_JMI_CAP];
+string g_RG_JMI_Trigger[RG_JMI_CAP];
+string g_RG_JMI_Tf[RG_JMI_CAP];
+string g_RG_JMI_Cond[RG_JMI_CAP];
+string g_RG_JMI_Status[RG_JMI_CAP];
+string g_RG_JMI_Lots[RG_JMI_CAP];
+string g_RG_JMI_Rr[RG_JMI_CAP];
+string g_RG_JMI_Flags[RG_JMI_CAP];
+bool   g_RG_JMI_Found[RG_JMI_CAP];
+bool   g_RG_JMI_Done[RG_JMI_CAP];
+int    g_RG_JMI_Count=0;
+bool   g_RG_JMI_Built=false;
+bool   g_RG_JMI_Overflow=false;
+long   g_RG_JMI_Size=-1;
+uint   g_RG_JMI_Checked=0;
+
+int RG_JMI_Slot(int ticket,bool create)
+{
+   if(ticket<=0) return(-1);
+
+   int s=ticket%RG_JMI_CAP;
+
+   for(int n=0;n<RG_JMI_CAP;n++)
+   {
+      if(g_RG_JMI_Ticket[s]==ticket) return(s);
+
+      if(g_RG_JMI_Ticket[s]==0)
+      {
+         if(!create) return(-1);
+         if(g_RG_JMI_Count>=RG_JMI_CAP-64) return(-1);
+
+         g_RG_JMI_Ticket[s]=ticket;
+         g_RG_JMI_Pattern[s]="";
+         g_RG_JMI_Trigger[s]="";
+         g_RG_JMI_Tf[s]="";
+         g_RG_JMI_Cond[s]="";
+         g_RG_JMI_Status[s]="";
+         g_RG_JMI_Lots[s]="";
+         g_RG_JMI_Rr[s]="";
+         g_RG_JMI_Flags[s]="";
+         g_RG_JMI_Found[s]=false;
+         g_RG_JMI_Done[s]=false;
+         g_RG_JMI_Count++;
+         return(s);
+      }
+
+      s++;
+      if(s>=RG_JMI_CAP) s=0;
+   }
+
+   return(-1);
+}
+
+void RG_JMI_Build()
+{
+   for(int i=0;i<RG_JMI_CAP;i++) g_RG_JMI_Ticket[i]=0;
+   g_RG_JMI_Count=0;
+   g_RG_JMI_Overflow=false;
+   g_RG_JMI_Built=true;
+   g_RG_JMI_Size=-1;
+   g_RG_JMI_Checked=GetTickCount();
+
+   int h=FileOpen(RG_JOURNAL_FILE,FILE_CSV|FILE_READ|FILE_SHARE_READ|FILE_SHARE_WRITE,';');
+   if(h==INVALID_HANDLE) return;
+
+   g_RG_JMI_Size=(long)FileSize(h);
+
+   string cols[32];
+
+   while(!FileIsEnding(h))
+   {
+      cols[0]=FileReadString(h);
+      if(cols[0]=="" && FileIsEnding(h)) break;
+      for(int c=1;c<32;c++) cols[c]=FileReadString(h);
+
+      if(cols[0]!="OPEN" && cols[0]!="CLOSE") continue;
+
+      int t=(int)StrToInteger(cols[1]);
+      if(t<=0) continue;
+
+      int s=RG_JMI_Slot(t,true);
+      if(s<0) { g_RG_JMI_Overflow=true; continue; }
+      if(g_RG_JMI_Done[s]) continue;
+
+      if(cols[24]!="" && cols[24]!="NONE") g_RG_JMI_Pattern[s]=cols[24];
+      if(cols[25]!="" && cols[25]!="NONE") g_RG_JMI_Trigger[s]=cols[25];
+      if(cols[26]!="" && cols[26]!="NONE") g_RG_JMI_Tf[s]=cols[26];
+      if(cols[27]!="" && cols[27]!="NONE") g_RG_JMI_Cond[s]=cols[27];
+      if(cols[28]!="" && cols[28]!="NONE") g_RG_JMI_Status[s]=cols[28];
+      if(cols[29]!="") g_RG_JMI_Rr[s]=cols[29];
+      if(cols[30]!="") g_RG_JMI_Lots[s]=cols[30];
+      if(cols[31]!="") g_RG_JMI_Flags[s]=cols[31];
+
+      bool rowHasMeta=(cols[24]!="" && cols[24]!="NONE") ||
+                      (cols[25]!="" && cols[25]!="NONE") ||
+                      (cols[26]!="" && cols[26]!="NONE") ||
+                      (cols[27]!="" && cols[27]!="NONE") ||
+                      cols[30]!="";
+      if(rowHasMeta) g_RG_JMI_Found[s]=true;
+      if(cols[0]=="OPEN" && rowHasMeta) g_RG_JMI_Done[s]=true;
+   }
+
+   FileClose(h);
+}
+
+void RG_JMI_Ensure()
+{
+   uint now=GetTickCount();
+
+   if(g_RG_JMI_Built && now-g_RG_JMI_Checked<1000) return;
+
+   g_RG_JMI_Checked=now;
+
+   long size=-1;
+   int h=FileOpen(RG_JOURNAL_FILE,FILE_CSV|FILE_READ|FILE_SHARE_READ|FILE_SHARE_WRITE,';');
+   if(h!=INVALID_HANDLE)
+   {
+      size=(long)FileSize(h);
+      FileClose(h);
+   }
+
+   if(g_RG_JMI_Built && size==g_RG_JMI_Size) return;
+
+   RG_JMI_Build();
+}
+
 bool RG_JournalReadMetaFromJournal(int ticket,string &pattern,string &trigger,string &tf,string &conditions,string &status,string &lots,string &rr,string &flags)
+{
+   RG_JMI_Ensure();
+
+   if(g_RG_JMI_Overflow)
+      return(RG_JournalReadMetaFromJournalScan(ticket,pattern,trigger,tf,conditions,status,lots,rr,flags));
+
+   int s=RG_JMI_Slot(ticket,false);
+   if(s<0) return(false);
+
+   if(g_RG_JMI_Pattern[s]!="") pattern=g_RG_JMI_Pattern[s];
+   if(g_RG_JMI_Trigger[s]!="") trigger=g_RG_JMI_Trigger[s];
+   if(g_RG_JMI_Tf[s]!="") tf=g_RG_JMI_Tf[s];
+   if(g_RG_JMI_Cond[s]!="") conditions=g_RG_JMI_Cond[s];
+   if(g_RG_JMI_Status[s]!="") status=g_RG_JMI_Status[s];
+   if(g_RG_JMI_Rr[s]!="") rr=g_RG_JMI_Rr[s];
+   if(g_RG_JMI_Lots[s]!="") lots=g_RG_JMI_Lots[s];
+   if(g_RG_JMI_Flags[s]!="") flags=g_RG_JMI_Flags[s];
+
+   return(g_RG_JMI_Found[s]);
+}
+
+bool RG_JournalReadMetaFromJournalScan(int ticket,string &pattern,string &trigger,string &tf,string &conditions,string &status,string &lots,string &rr,string &flags)
 {
    int h=FileOpen(RG_JOURNAL_FILE,FILE_CSV|FILE_READ|FILE_SHARE_READ|FILE_SHARE_WRITE,';');
    if(h==INVALID_HANDLE) return(false);
@@ -755,6 +1043,32 @@ void RG_JournalWriteState(int ticket,string originalLots,string lastLots,string 
    FileClose(h);
 }
 
+// Tag of ONE stop-loss move, judged when it is seen (used later by
+// RG_JournalSLMoveCode to decide what the FINAL stop means):
+//   RF = the risk-free function moved it   BE = SL put on the entry price
+//   TR = trailing moved it toward profit   "" = other move
+string RG_JournalClassifySLMove(int ticket,double prevSL,double newSL,string alreadyText)
+{
+   if(newSL<=0.0) return("");
+   double entry=OrderOpenPrice();
+   double point=MarketInfo(OrderSymbol(),MODE_POINT);
+   if(point<=0.0) return("");
+   bool isBuy=(OrderType()==OP_BUY);
+
+   if(RG_IsRiskFreeDone(ticket) && StringFind(alreadyText,"[RF]")<0 &&
+      (isBuy ? newSL>=entry-1.5*point : newSL<=entry+1.5*point))
+      return("RF");
+
+   if(MathAbs(newSL-entry)<=1.5*point)
+      return("BE");
+
+   bool improved=(prevSL>0.0 && (isBuy ? newSL>prevSL : newSL<prevSL));
+   if(improved && RG_TrailingIsEnabled(ticket))
+      return("TR");
+
+   return("");
+}
+
 void RG_JournalTrackOpenState(int ticket)
 {
    if(ticket<=0 || !OrderSelect(ticket,SELECT_BY_TICKET,MODE_TRADES) || !RG_JournalIsMarketType(OrderType())) return;
@@ -794,6 +1108,8 @@ void RG_JournalTrackOpenState(int ticket)
    if(sl>0.0 && prevSL>0.0 && point>0.0 && MathAbs(sl-prevSL)>point*0.5)
    {
       string item=DoubleToString(prevSL,digits)+" -> "+DoubleToString(sl,digits);
+      string kind=RG_JournalClassifySLMove(ticket,prevSL,sl,slMoveText);
+      if(kind!="") item+=" ["+kind+"]";
       if(slMoveText!="") slMoveText+=" | ";
       slMoveText+=item;
       changed=true;
@@ -801,6 +1117,8 @@ void RG_JournalTrackOpenState(int ticket)
    else if(sl>0.0 && prevSL<=0.0)
    {
       string item="0 -> "+DoubleToString(sl,digits);
+      string kind=RG_JournalClassifySLMove(ticket,prevSL,sl,slMoveText);
+      if(kind!="") item+=" ["+kind+"]";
       if(slMoveText!="") slMoveText+=" | ";
       slMoveText+=item;
       changed=true;
@@ -851,12 +1169,24 @@ string RG_JournalGetDescription(int ticket)
    return(CharArrayToString(bytes,0,count,CP_ACP));
 }
 
-void RG_JournalSetDescription(int ticket,string description)
+// Diagnostics: lookup messages are printed only while an Excel export runs.
+bool g_RG_JournalLogDescriptionLookup=false;
+int g_RG_JournalExportRows=0;
+int g_RG_JournalExportWithDescription=0;
+
+// Writes the description file of ONE ticket.
+bool RG_JournalWriteDescriptionFile(int ticket,string description)
 {
-   if(ticket<=0) return;
+   if(ticket<=0) return(false);
+   FolderCreate("RiskGuard");
+   FolderCreate(RG_JOURNAL_FOLDER);
    string f=RG_JournalDescriptionFile(ticket);
    int h=FileOpen(f,FILE_BIN|FILE_WRITE|FILE_SHARE_READ|FILE_SHARE_WRITE);
-   if(h==INVALID_HANDLE) return;
+   if(h==INVALID_HANDLE)
+   {
+      Print("HAMI description NOT saved, ticket ",ticket," file ",f," error ",GetLastError());
+      return(false);
+   }
 
    // UTF-8 BOM allows reliable encoding detection while remaining Excel/tool
    // friendly. Write the text bytes without StringToCharArray's trailing NUL.
@@ -872,6 +1202,65 @@ void RG_JournalSetDescription(int ticket,string description)
       FileWriteArray(h,bytes,0,chars-1);
 
    FileClose(h);
+
+   return(true);
+}
+
+// The popup is opened for ONE ticket (e.g. the first part of a TP1/TP2/TP3 SET),
+// but the journal / Excel export reads the description of the logical trade's
+// canonical ticket, which can be another part. So the same text is stored for
+// every part of the SET that is still open or pending.
+void RG_JournalSetDescription(int ticket,string description)
+{
+   if(ticket<=0) return;
+
+   RG_JournalWriteDescriptionFile(ticket,description);
+
+   if(!OrderSelect(ticket,SELECT_BY_TICKET))
+      return;
+
+   string sym=OrderSymbol();
+   int magic=OrderMagicNumber();
+   int gid=0;
+   int lvl=0;
+   if(!RG_SplitParse(OrderComment(),gid,lvl))
+      return;
+
+   for(int i=OrdersTotal()-1;i>=0;i--)
+   {
+      if(!OrderSelect(i,SELECT_BY_POS,MODE_TRADES)) continue;
+      if(OrderTicket()==ticket) continue;
+      if(OrderSymbol()!=sym || OrderMagicNumber()!=magic) continue;
+
+      int g2=0;
+      int l2=0;
+      if(!RG_SplitParse(OrderComment(),g2,l2) || g2!=gid) continue;
+
+      RG_JournalWriteDescriptionFile(OrderTicket(),description);
+   }
+}
+
+// Description of a logical trade: its own ticket first, then every other
+// fragment / part of the same group (history), so a split SET never loses it.
+string RG_JournalGetLogicalDescription(int ticket)
+{
+   string d=RG_JournalGetDescription(ticket);
+   if(d!="" || ticket<=0) return(d);
+
+   if(!RG_JournalEnsureHistoryCache()) return("");
+   int idx=RG_JournalHistoryFind(ticket);
+   if(idx<0)
+      return("");
+
+   int candidate=g_RG_JournalHistoryCache[idx].groupRoot;
+   while(candidate>=0)
+   {
+      int ct=g_RG_JournalHistoryCache[candidate].ticket;
+      d=RG_JournalGetDescription(ct);
+      if(d!="") return(d);
+      candidate=g_RG_JournalHistoryCache[candidate].nextGroup;
+   }
+   return("");
 }
 
 void RG_JournalDeleteDescription(int ticket)
@@ -937,19 +1326,73 @@ bool RG_JournalHasOpenRecord(int ticket)
    return(false);
 }
 
+// The open-state check reads a small file per ticket. It used to run for every
+// open position on EVERY timer cycle (once per second, on every chart): constant
+// disk access that can stall the terminal for seconds (antivirus, slow disk).
+// Now the file is only read when the lots or SL of the ticket changed (or the
+// ticket is seen for the first time in this session).
+#define RG_JOURNAL_OPENCACHE_N 64
+int    g_RG_JournalOpenCacheTicket[RG_JOURNAL_OPENCACHE_N];
+double g_RG_JournalOpenCacheLots[RG_JOURNAL_OPENCACHE_N];
+double g_RG_JournalOpenCacheSL[RG_JOURNAL_OPENCACHE_N];
+int    g_RG_JournalOpenCacheCount=0;
+int    g_RG_JournalOpenCacheNext=0;
+
+void RG_JournalTrackOpenStateCached(int ticket)
+{
+   // The caller has just selected this ticket.
+   double lots=OrderLots();
+   double sl=OrderStopLoss();
+
+   int idx=-1;
+   for(int i=0;i<g_RG_JournalOpenCacheCount;i++)
+   {
+      if(g_RG_JournalOpenCacheTicket[i]==ticket)
+      {
+         idx=i;
+         break;
+      }
+   }
+
+   if(idx>=0 &&
+      MathAbs(g_RG_JournalOpenCacheLots[idx]-lots)<0.0000001 &&
+      MathAbs(g_RG_JournalOpenCacheSL[idx]-sl)<0.0000001)
+      return;
+
+   RG_JournalTrackOpenState(ticket);
+
+   if(idx<0)
+   {
+      if(g_RG_JournalOpenCacheCount<RG_JOURNAL_OPENCACHE_N)
+      {
+         idx=g_RG_JournalOpenCacheCount;
+         g_RG_JournalOpenCacheCount++;
+      }
+      else
+      {
+         idx=g_RG_JournalOpenCacheNext;
+         g_RG_JournalOpenCacheNext=(g_RG_JournalOpenCacheNext+1)%RG_JOURNAL_OPENCACHE_N;
+      }
+      g_RG_JournalOpenCacheTicket[idx]=ticket;
+   }
+
+   g_RG_JournalOpenCacheLots[idx]=lots;
+   g_RG_JournalOpenCacheSL[idx]=sl;
+}
+
 void RG_JournalAppendOpen(int ticket)
 {
    if(ticket<=0||!OrderSelect(ticket,SELECT_BY_TICKET,MODE_TRADES)||!RG_JournalIsMarketType(OrderType()))return;
    string key=RG_JournalGV("OPEN_"+IntegerToString(ticket));
    if(RG_JournalKnownFlag("OPEN",ticket))
    {
-      RG_JournalTrackOpenState(ticket);
+      RG_JournalTrackOpenStateCached(ticket);
       return;
    }
    if(RG_JournalHasOpenRecord(ticket))
    {
       GlobalVariableSet(key,1.0);
-      RG_JournalTrackOpenState(ticket);
+      RG_JournalTrackOpenStateCached(ticket);
       return;
    }
    RG_JournalTrackOpenState(ticket);
@@ -1050,16 +1493,25 @@ void RG_JournalScan()
 
 void RG_JournalInit()
 {
+   uint initT0=GetTickCount();
    FolderCreate("RiskGuard");
    FolderCreate(RG_JOURNAL_FOLDER);
    RG_JournalLoadSettings();
    RG_JournalWriteHeader();
    g_RG_JournalReady=true;
+   uint tSetup=GetTickCount()-initT0;
    // Build the per-ticket fast flags once from Journal.csv. This removes the
    // O(history x journal-file-scan) startup pattern of J05.
    RG_JournalWarmKnownFlags();
+   uint tWarm=GetTickCount()-initT0-tSetup;
    RG_JournalScan();
+   uint tScan=GetTickCount()-initT0-tSetup-tWarm;
    RG_JournalRefreshAccountStats(true);
+   uint tStats=GetTickCount()-initT0-tSetup-tWarm-tScan;
+   // HAMI10zG: startup diagnosis
+   if(tSetup+tWarm+tScan+tStats>=500)
+      Print("HAMI PERF journal init: setup=",IntegerToString((int)tSetup),"ms warmflags=",IntegerToString((int)tWarm),
+            "ms scan=",IntegerToString((int)tScan),"ms stats=",IntegerToString((int)tStats),"ms");
 }
 
 void RG_JournalUpdate()
@@ -1208,6 +1660,152 @@ bool RG_JournalReadLogicalTradeState(int ticket,string &originalLots,string &las
    return(found || partialText!="" || slMoveText!="");
 }
 
+// "Stop Loss Move" column = what the FINAL stop (at close) means compared with the
+// stop at SET time. Only the final position counts, not the path:
+//   RI = risk increased (final stop further from the entry than at SET)
+//   RD = risk reduced but the position still has risk (stop between SET stop and entry)
+//   BE = stop on the entry price            RF = risk free (costs covered)
+//   TR = trailing moved the stop into profit  LP = profit locked by hand
+//   ""  = stop unchanged since SET (or unknown)
+// RF / TR come from the tags written while the moves were seen ("[RF]", "[TR]").
+string RG_JournalSLMoveCode(string slMoveText,double entry,int type,string originalSLText,double finalSL,double point)
+{
+   double orig=StrToDouble(originalSLText);
+   if(orig<=0.0 || finalSL<=0.0 || point<=0.0 || entry<=0.0) return("");
+   double tol=1.5*point;
+   bool isBuy=(type==OP_BUY);
+
+   if(MathAbs(finalSL-orig)<=tol) return("");
+
+   bool lessRisk=(isBuy ? finalSL>orig : finalSL<orig);
+   if(!lessRisk) return("RI");
+
+   bool atEntry=(MathAbs(finalSL-entry)<=tol);
+   bool profitSide=(isBuy ? finalSL>entry+tol : finalSL<entry-tol);
+   bool hasTR=(StringFind(slMoveText,"[TR]")>=0);
+   bool hasRF=(StringFind(slMoveText,"[RF]")>=0);
+
+   if(profitSide)
+   {
+      if(hasTR) return("TR");
+      if(hasRF) return("RF");
+      return("LP");
+   }
+   if(atEntry)
+      return(hasRF ? "RF" : "BE");
+
+   return("RD");
+}
+
+// "Exit Type" column: HOW the trade was closed (moves of SL/TP do not matter).
+//   SET & FORGET = every part was closed by its take profit or stop loss
+//   MANUAL       = at least one part was closed by hand (also partial closes)
+// "" = unknown (e.g. stop out).
+string RG_JournalExitType(int ticket)
+{
+   if(ticket<=0 || !RG_JournalEnsureHistoryCache()) return("");
+
+   int tickets[];
+   ArrayResize(tickets,0);
+   int idx=RG_JournalHistoryFind(ticket);
+   if(idx<0)
+   {
+      ArrayResize(tickets,1);
+      tickets[0]=ticket;
+   }
+   else
+   {
+      int candidate=g_RG_JournalHistoryCache[idx].groupRoot;
+      while(candidate>=0)
+      {
+         int n=ArraySize(tickets);
+         ArrayResize(tickets,n+1);
+         tickets[n]=g_RG_JournalHistoryCache[candidate].ticket;
+         candidate=g_RG_JournalHistoryCache[candidate].nextGroup;
+      }
+   }
+
+   int autoCount=0,manualCount=0,otherCount=0;
+   for(int i=0;i<ArraySize(tickets);i++)
+   {
+      if(!OrderSelect(tickets[i],SELECT_BY_TICKET,MODE_HISTORY)) continue;
+      if(!RG_JournalIsMarketType(OrderType())) continue;
+
+      string cm=OrderComment();
+      StringToLower(cm);
+      bool tpHit=(StringFind(cm,"[tp]")>=0);
+      bool slHit=(StringFind(cm,"[sl]")>=0);
+      bool soHit=(StringFind(cm,"[so")>=0);
+
+      double pt=MarketInfo(OrderSymbol(),MODE_POINT);
+      double cp=OrderClosePrice();
+      if(!tpHit && OrderTakeProfit()>0.0 && pt>0.0 && MathAbs(cp-OrderTakeProfit())<=2.0*pt) tpHit=true;
+      if(!slHit && OrderStopLoss()>0.0 && pt>0.0 && MathAbs(cp-OrderStopLoss())<=2.0*pt) slHit=true;
+
+      if(tpHit || slHit) autoCount++;
+      else if(soHit) otherCount++;
+      else manualCount++;
+   }
+
+   // The loop changed the globally selected order: select the logical trade again.
+   OrderSelect(ticket,SELECT_BY_TICKET,MODE_HISTORY);
+
+   if(manualCount>0) return("MANUAL");
+   if(autoCount>0 && otherCount==0) return("SET & FORGET");
+   return("");
+}
+
+// Exit type of ONE history ticket (one part of a split trade).
+string RG_JournalExitTypeOfTicket(int ticket)
+{
+   if(ticket<=0) return("");
+   if(!OrderSelect(ticket,SELECT_BY_TICKET,MODE_HISTORY)) return("");
+   if(!RG_JournalIsMarketType(OrderType())) return("");
+
+   string cm=OrderComment();
+   StringToLower(cm);
+   bool tpHit=(StringFind(cm,"[tp]")>=0);
+   bool slHit=(StringFind(cm,"[sl]")>=0);
+   bool soHit=(StringFind(cm,"[so")>=0);
+
+   double pt=MarketInfo(OrderSymbol(),MODE_POINT);
+   double cp=OrderClosePrice();
+   if(!tpHit && OrderTakeProfit()>0.0 && pt>0.0 && MathAbs(cp-OrderTakeProfit())<=2.0*pt) tpHit=true;
+   if(!slHit && OrderStopLoss()>0.0 && pt>0.0 && MathAbs(cp-OrderStopLoss())<=2.0*pt) slHit=true;
+
+   if(tpHit || slHit) return("SET & FORGET");
+   if(soHit) return("");
+   return("MANUAL");
+}
+
+// Parts (history tickets) of the logical trade that `ticket` belongs to,
+// sorted by TP level (TP1, TP2, TP3); parts without a level go last.
+int RG_JournalGroupParts(int ticket,int &tickets[],int &levels[])
+{
+   ArrayResize(tickets,0); ArrayResize(levels,0);
+   if(ticket<=0 || !RG_JournalEnsureHistoryCache()) return(0);
+   int idx=RG_JournalHistoryFind(ticket);
+   if(idx<0) return(0);
+   int candidate=g_RG_JournalHistoryCache[idx].groupRoot;
+   while(candidate>=0)
+   {
+      int n=ArraySize(tickets);
+      ArrayResize(tickets,n+1); ArrayResize(levels,n+1);
+      tickets[n]=g_RG_JournalHistoryCache[candidate].ticket;
+      levels[n]=(g_RG_JournalHistoryCache[candidate].splitLevel>0 ? g_RG_JournalHistoryCache[candidate].splitLevel : 99);
+      candidate=g_RG_JournalHistoryCache[candidate].nextGroup;
+   }
+   int cnt=ArraySize(tickets);
+   for(int a=0;a<cnt-1;a++)
+      for(int b=a+1;b<cnt;b++)
+         if(levels[b]<levels[a] || (levels[b]==levels[a] && tickets[b]<tickets[a]))
+         {
+            int t=tickets[a]; tickets[a]=tickets[b]; tickets[b]=t;
+            int l=levels[a]; levels[a]=levels[b]; levels[b]=l;
+         }
+   return(cnt);
+}
+
 //====================================================
 // JOURNAL CORE DATA VIEW
 //====================================================
@@ -1271,10 +1869,14 @@ int RG_JournalLoadClosedRecords(RG_JournalRecord &rows[],datetime fromDate,datet
       int splitParts=0;
       bool isSplit=RG_JournalSplitParts(ticket,splitParts);
       // Parts of one SET are partial ENTRIES; only a real partial close is a partial exit.
-      rows[n].partialExit=((sp!="" || (aggregateFragments>1 && !isSplit)) ? RG_JournalCheckMark() : "");
+      // HAMI10u: "partialExit" now holds the EXIT TYPE and "slMove" the SL-move kinds.
+      double rowEntry=OrderOpenPrice();
+      int rowType=OrderType();
+      double rowPoint=MarketInfo(OrderSymbol(),MODE_POINT);
+      rows[n].partialExit=RG_JournalExitType(ticket);
       rows[n].partialEntry=(isSplit ? IntegerToString(splitParts) : "");
-      rows[n].slMove=(ss!="" ? RG_JournalCheckMark() : "");
-      rows[n].description=RG_JournalGetDescription(ticket);
+      rows[n].slMove=RG_JournalSLMoveCode(ss,rowEntry,rowType,sol,OrderStopLoss(),rowPoint);
+      rows[n].description=RG_JournalGetLogicalDescription(ticket);
    }
    return(ArraySize(rows));
 }
@@ -1363,6 +1965,56 @@ void RG_JournalRefreshAccountStats(bool force=false)
    }
    ArrayResize(items,used);
 
+   // HAMI10zH: a part can only belong to the same logical trade as parts with
+   // the same SET id (split) or the same open time (not split). Sort once and
+   // scan only that run instead of the whole history for every part.
+   int    ord[];
+   int    runLo[];
+   int    runHi[];
+   double sortKey[];
+   ArrayResize(ord,used);
+   ArrayResize(runLo,used);
+   ArrayResize(runHi,used);
+   ArrayResize(sortKey,used);
+
+   if(used>0 && used<99999)
+   {
+      for(int k=0;k<used;k++)
+      {
+         double keyBase=(items[k].splitGid>0 ? 4000000000.0+(double)items[k].splitGid : (double)items[k].openTime);
+         sortKey[k]=keyBase*100000.0+(double)k;
+      }
+
+      ArraySort(sortKey);
+
+      int rp=0;
+      while(rp<used)
+      {
+         long baseP=((long)sortKey[rp])/100000;
+         int rq=rp;
+         while(rq+1<used && ((long)sortKey[rq+1])/100000==baseP) rq++;
+
+         for(int rs=rp;rs<=rq;rs++)
+         {
+            int member=(int)(((long)sortKey[rs])%100000);
+            ord[rs]=member;
+            runLo[member]=rp;
+            runHi[member]=rq;
+         }
+
+         rp=rq+1;
+      }
+   }
+   else
+   {
+      for(int k2=0;k2<used;k2++)
+      {
+         ord[k2]=k2;
+         runLo[k2]=0;
+         runHi[k2]=used-1;
+      }
+   }
+
    int trades=0,wins=0,losses=0;
    double net=0.0,grossWin=0.0,grossLoss=0.0;
    double pointCache[];
@@ -1390,8 +2042,9 @@ void RG_JournalRefreshAccountStats(bool force=false)
 
       bool selectedA=((items[a].pattern!="" && items[a].pattern!="NONE") ||
                       (items[a].trigger!="" && items[a].trigger!="NONE"));
-      for(int b=0;b<used;b++)
+      for(int pb=runLo[a];pb<=runHi[a];pb++)
       {
+         int b=ord[pb];
          if(a==b) continue;
          if(items[a].splitGid>0 || items[b].splitGid>0)
          {
@@ -1423,8 +2076,9 @@ void RG_JournalRefreshAccountStats(bool force=false)
 
       double tradePL=0.0;
       int groupedCount=0;
-      for(int c=0;c<used;c++)
+      for(int pc=runLo[a];pc<=runHi[a];pc++)
       {
+         int c=ord[pc];
          if(items[a].splitGid>0 || items[c].splitGid>0)
          {
             if(items[a].splitGid!=items[c].splitGid || items[a].symbol!=items[c].symbol) continue;
@@ -1585,6 +2239,17 @@ void RG_JournalKellySetCap(double v)
    GlobalVariableSet(RG_JournalKellyCapKey(),v);
 }
 
+// Confidence in f from the sample size: N/(N+N0). With few closed trades f is
+// only a rough estimate, so the suggestion is scaled down; the more trades, the
+// closer the factor gets to 1. N0 = JournalKellyConfidenceTrades (0 = no scaling).
+double RG_JournalKellyConfidence(int trades)
+{
+   if(JournalKellyConfidenceTrades<=0 || trades<=0)
+      return(1.0);
+
+   return((double)trades/((double)trades+(double)JournalKellyConfidenceTrades));
+}
+
 // Practical risk suggested by Kelly: a fraction of f, capped, and only once
 // there are enough closed trades. Returns -1 when there is not enough data.
 double RG_JournalSafeRiskPercent(double f,int trades)
@@ -1592,7 +2257,7 @@ double RG_JournalSafeRiskPercent(double f,int trades)
    if(trades<JournalKellyMinTrades)
       return(-1.0);
 
-   double r=f*100.0*JournalKellyFraction;
+   double r=f*100.0*JournalKellyFraction*RG_JournalKellyConfidence(trades);
 
    if(r>RG_JournalKellyCap())
       r=RG_JournalKellyCap();
@@ -1614,7 +2279,8 @@ string RG_JournalSafeRiskText(double f,int trades)
    if(r<0.0)
       return(cap+"   SAFE: "+IntegerToString(trades)+"/"+IntegerToString(JournalKellyMinTrades)+" trades");
 
-   return(cap+"   SAFE: "+DoubleToString(r,2)+"%");
+   return(cap+"   SAFE: "+DoubleToString(r,2)+"% = f x "+DoubleToString(JournalKellyFraction,2)+
+          " x conf "+DoubleToString(RG_JournalKellyConfidence(trades),2));
 }
 
 // Explanation (tooltip of the summary).
@@ -1622,7 +2288,8 @@ string RG_JournalSafeRiskTip(double f,int trades)
 {
    return("Kelly f = "+DoubleToString(f*100.0,2)+"%.   MAX RISK = the cap ("+
           DoubleToString(RG_JournalKellyCap(),2)+"%) that no suggestion may exceed.   SAFE = min( f x "+
-          DoubleToString(JournalKellyFraction,2)+" , MAX RISK ), shown after "+
+          DoubleToString(JournalKellyFraction,2)+" x confidence "+DoubleToString(RG_JournalKellyConfidence(trades),2)+
+          " (= N/(N+"+IntegerToString(JournalKellyConfidenceTrades)+"), N = "+IntegerToString(trades)+" trades) , MAX RISK ), shown after "+
           IntegerToString(JournalKellyMinTrades)+" closed trades.   Edit MAX RISK in the JOURNAL tab (0.1 - 5%); the other Kelly values are EA inputs.");
 }
 
@@ -1753,12 +2420,27 @@ void RG_JournalHtmlCell(int handle,string value)
    FileWriteString(handle,"<td>"+RG_JournalHtmlEscape(value)+"</td>\r\n");
 }
 
+// Style of one Excel cell. The first row of every trade gets a thick top border;
+// on the following rows of a split trade the shared columns (0-9) are greyed so
+// the trade reads as one block, while every cell keeps its value (filters and
+// pivot tables still work).
+string RG_JournalCellStyle(bool firstRow,int col,bool continuation)
+{
+   string st="";
+   if(firstRow) st+="border-top:2px solid #000000;";
+   if(continuation && col<=9) st+="color:#A6A6A6;";
+   if(st=="") return("");
+   return(" style=\""+st+"\"");
+}
+
 bool RG_JournalExportRaw(datetime fromDate,datetime toDate,string &outFile)
 {
    g_RG_JournalLastExportError=0; outFile="";
-   string folder="RiskGuard\\DOCS";
-   FolderCreate("RiskGuard"); FolderCreate(folder);
-   string target=folder+"\\RiskGuard_Journal.xls";
+   g_RG_JournalExportRows=0;
+   g_RG_JournalExportWithDescription=0;
+   string folder="HAMI\\DOCS";
+   FolderCreate("HAMI"); FolderCreate(folder);
+   string target=folder+"\\HAMI_Journal.xls";
    int out=FileOpen(target,FILE_TXT|FILE_WRITE|FILE_UNICODE|FILE_SHARE_READ|FILE_SHARE_WRITE);
    if(out==INVALID_HANDLE){ g_RG_JournalLastExportError=GetLastError(); return(false); }
    outFile=target;
@@ -1787,14 +2469,41 @@ bool RG_JournalExportRaw(datetime fromDate,datetime toDate,string &outFile)
    double f=(A>0.0 ? ((((A+1.0)*P)-1.0)/A) : 0.0);
    if(f<0.0) f=0.0;
 
-   FileWriteString(out,"<table class=\"summary\"><tr><th>Parameter</th><th>Value</th><th>Formula</th></tr>");
-   FileWriteString(out,"<tr><td>A</td><td>"+DoubleToString(A,4)+"</td><td colspan=\"3\">Average Win / Average Loss</td></tr>");
-   FileWriteString(out,"<tr><td>P</td><td>"+DoubleToString(P*100.0,2)+"%</td><td colspan=\"3\">Winning Trades / Total Trades</td></tr>");
-   FileWriteString(out,"<tr><td>f</td><td>"+DoubleToString(f*100.0,2)+"%</td><td colspan=\"3\">(((A+1) &times; P) &minus; 1) / A</td></tr></table><br>");
+   // HAMI10zB: compact summary (A-B) with a short stop-loss legend beside it (D-P).
+   double kFrac=JournalKellyFraction;
+   double kConf=RG_JournalKellyConfidence(total);
+   double kSafe=RG_JournalSafeRiskPercent(f,total);
+   string kSafeTxt=(kSafe<0.0 ? "n/a ("+IntegerToString(total)+"/"+IntegerToString(JournalKellyMinTrades)+")" : DoubleToString(kSafe,2)+"%");
+   string sumA[8],sumB[8];
+   sumA[0]="Parameter"; sumB[0]="Value";
+   sumA[1]="A"; sumB[1]=DoubleToString(A,4);
+   sumA[2]="P"; sumB[2]=DoubleToString(P*100.0,2)+"%";
+   sumA[3]="f"; sumB[3]=DoubleToString(f*100.0,2)+"%";
+   sumA[4]="Kelly fraction"; sumB[4]=DoubleToString(kFrac,2);
+   sumA[5]="Confidence"; sumB[5]=DoubleToString(kConf,2);
+   sumA[6]="SAFE RISK"; sumB[6]=kSafeTxt;
+   sumA[7]="MAX RISK"; sumB[7]=DoubleToString(RG_JournalKellyCap(),2)+"%";
+   string legT[3];
+   legT[0]="BE = stop on entry  |  RF = risk free (costs covered)  |  TR = trailing";
+   legT[1]="LP = profit locked by hand  |  RD = risk reduced, still at risk  |  RI = risk increased";
+   legT[2]="empty = stop not moved";
+   FileWriteString(out,"<table class=\"summary\">");
+   for(int r=0;r<8;r++)
+   {
+      string tag=(r==0 ? "th" : "td");
+      FileWriteString(out,"<tr><"+tag+">"+sumA[r]+"</"+tag+"><"+tag+">"+sumB[r]+"</"+tag+">");
+      FileWriteString(out,"<td style=\"border:none;background:#FFFFFF;\"></td>");
+      if(r==0)
+         FileWriteString(out,"<th rowspan=\"3\">Stop Loss Move</th>");
+      if(r<3)
+         FileWriteString(out,"<td colspan=\"12\" style=\"text-align:left;font-weight:normal;\">"+RG_JournalHtmlEscape(legT[r])+"</td>");
+      FileWriteString(out,"</tr>");
+   }
+   FileWriteString(out,"</table><br>");
 
-   string headers[18]={"Trade #","Date","Symbol","Time","Trade Type","Trade Timeframe","Pattern","Conditions","Trigger","Risk/Reward","Volume","Partial Entry","Partial Exit","Take Profit","Stop Loss","Stop Loss Move","Result","Description"};
+   string headers[16]={"Trade #","Date","Symbol","Time","Trade Type","Trade Timeframe","Pattern","Conditions","Trigger","Risk/Reward","Volume","Partial Entry","Exit Type","Stop Loss Move","Result","Description"};
    FileWriteString(out,"<table><tr>");
-   for(int hi=0;hi<18;hi++) FileWriteString(out,"<th>"+RG_JournalHtmlEscape(headers[hi])+"</th>");
+   for(int hi=0;hi<16;hi++) FileWriteString(out,"<th>"+RG_JournalHtmlEscape(headers[hi])+"</th>");
    FileWriteString(out,"</tr>");
 
    for(int i=OrdersHistoryTotal()-1;i>=0;i--)
@@ -1823,34 +2532,81 @@ bool RG_JournalExportRaw(datetime fromDate,datetime toDate,string &outFile)
       string date=TimeToString(ct,TIME_DATE);
       string tm=TimeToString(ct,TIME_SECONDS);
       string result=DoubleToString(aggregateNet,2);
-      string row[18];
+      string row[16];
       row[0]=IntegerToString(ticket); row[1]=date; row[2]=tradeSymbol; row[3]=tm; row[4]=RG_JournalTypeName(tradeType);
       row[5]=(tf!="" ? tf : "NONE"); row[6]=(pattern!="" ? pattern : "NONE"); row[7]=RG_JournalConditionMark(conditions); row[8]=(trigger!="" ? trigger : "NONE"); row[9]=rr; row[10]=volume; row[11]=""; row[12]="";
-      row[13]=DoubleToString(tradeTP,tradeDigits); row[14]=DoubleToString(tradeSL,tradeDigits);
       string stateOriginalLots,stateLastLots,stateOriginalSL,stateLastSL,statePartial,stateSLMoves;
       RG_JournalReadLogicalTradeState(ticket,stateOriginalLots,stateLastLots,stateOriginalSL,stateLastSL,statePartial,stateSLMoves);
-      double entryLotsForPartial=(metaLots!="" ? StrToDouble(metaLots) : OrderLots());
-      double lotStepForPartial=MarketInfo(OrderSymbol(),MODE_LOTSTEP);
-      if(lotStepForPartial<=0.0) lotStepForPartial=0.01;
-      // Parts of one SET are a partial ENTRY (shown with the number of parts);
-      // only a real partial close is a partial exit.
+      // Parts of one SET are a partial ENTRY; only a real partial close is a partial exit.
       int splitParts=0;
       bool isSplit=RG_JournalSplitParts(ticket,splitParts);
-      bool partialDetected=(statePartial!="" || (aggregateFragments>1 && !isSplit) || (!isSplit && entryLotsForPartial>aggregateLots+0.5*lotStepForPartial));
-      row[11]=(isSplit ? IntegerToString(splitParts)+" parts" : "");
-      row[12]=(partialDetected ? RG_JournalCheckMark() : "");
-      row[15]=(stateSLMoves!="" ? RG_JournalCheckMark() : "");
-      row[16]=result; row[17]=RG_JournalGetDescription(ticket);
-      FileWriteString(out,"<tr>");
-      for(int ci=0;ci<18;ci++)
+      string descText=RG_JournalGetLogicalDescription(ticket);
+      double pointForSL=MarketInfo(tradeSymbol,MODE_POINT);
+
+      if(isSplit)
       {
+         // HAMI10zA: one row per part (TP1 / TP2 / TP3) with its own volume,
+         // Exit Type, Stop Loss Move and Result.
+         int pTickets[],pLevels[];
+         int pc=RG_JournalGroupParts(ticket,pTickets,pLevels);
+         for(int pi=0;pi<pc;pi++)
+         {
+            string pRow[16];
+            for(int ci0=0;ci0<16;ci0++) pRow[ci0]=row[ci0];
+            double pLots=0.0,pNet=0.0,pSL=0.0;
+            if(OrderSelect(pTickets[pi],SELECT_BY_TICKET,MODE_HISTORY))
+            {
+               pLots=OrderLots();
+               pNet=OrderProfit()+OrderSwap()+OrderCommission();
+               pSL=OrderStopLoss();
+            }
+            string pOL,pLL,pOS,pLS,pPT,pSM;
+            if(!RG_JournalReadState(pTickets[pi],pOL,pLL,pOS,pLS,pPT,pSM) || pOS=="")
+            { pOS=stateOriginalSL; pSM=stateSLMoves; }
+            pRow[10]=DoubleToString(pLots,2);
+            // TP1 / TP2 / TP3. A part closed in two steps by hand shows "TP1 #1", "TP1 #2".
+            int sameLevel=0,sameIndex=0;
+            for(int q=0;q<pc;q++)
+               if(pLevels[q]==pLevels[pi]) { sameLevel++; if(q<=pi) sameIndex++; }
+            if(pLevels[pi]<=3)
+               pRow[11]="TP"+IntegerToString(pLevels[pi])+(sameLevel>1 ? " #"+IntegerToString(sameIndex) : "");
+            else
+               pRow[11]="part "+IntegerToString(pi+1)+"/"+IntegerToString(pc);
+            pRow[12]=RG_JournalExitTypeOfTicket(pTickets[pi]);
+            pRow[13]=RG_JournalSLMoveCode(pSM,tradeOpenPrice,tradeType,pOS,pSL,pointForSL);
+            pRow[14]=DoubleToString(pNet,2);
+            pRow[15]=(pi==0 ? descText : "");
+            g_RG_JournalExportRows++;
+            if(pi==0 && pRow[15]!="") g_RG_JournalExportWithDescription++;
+            FileWriteString(out,"<tr>");
+            for(int ci=0;ci<16;ci++)
+            {
+               string cst=RG_JournalCellStyle(pi==0,ci,pi>0);
+               if(ci==7)
+                  FileWriteString(out,"<td"+cst+">"+(RG_JournalConditionIsComplete(conditions) ? "&#10003;" : "&#10007;")+"</td>");
+               else FileWriteString(out,"<td"+cst+">"+RG_JournalHtmlEscape(pRow[ci])+"</td>");
+            }
+            FileWriteString(out,"</tr>");
+         }
+         // The helpers changed the globally selected order.
+         OrderSelect(ticket,SELECT_BY_TICKET,MODE_HISTORY);
+         continue;
+      }
+
+      row[11]="";
+      row[12]=RG_JournalExitType(ticket);
+      row[13]=RG_JournalSLMoveCode(stateSLMoves,tradeOpenPrice,tradeType,stateOriginalSL,tradeSL,pointForSL);
+      row[14]=result; row[15]=descText;
+      g_RG_JournalExportRows++;
+      if(row[15]!="")
+         g_RG_JournalExportWithDescription++;
+      FileWriteString(out,"<tr>");
+      for(int ci=0;ci<16;ci++)
+      {
+         string cst=RG_JournalCellStyle(true,ci,false);
          if(ci==7)
-            FileWriteString(out,"<td>"+(RG_JournalConditionIsComplete(conditions) ? "&#10003;" : "&#10007;")+"</td>");
-         else if(ci==15 && row[ci]==RG_JournalCheckMark())
-            FileWriteString(out,"<td>&#10003;</td>");
-         else if(ci==12 && row[ci]==RG_JournalCheckMark())
-            FileWriteString(out,"<td>&#10003;</td>");
-         else FileWriteString(out,"<td>"+RG_JournalHtmlEscape(row[ci])+"</td>");
+            FileWriteString(out,"<td"+cst+">"+(RG_JournalConditionIsComplete(conditions) ? "&#10003;" : "&#10007;")+"</td>");
+         else FileWriteString(out,"<td"+cst+">"+RG_JournalHtmlEscape(row[ci])+"</td>");
       }
       FileWriteString(out,"</tr>");
    }

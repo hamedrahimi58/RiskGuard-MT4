@@ -2,6 +2,7 @@
 #define __RG_TRAILING_MQH__
 
 #include <RG_Settings.mqh>
+#include <Trade/RG_SlWatch.mqh>
 
 //====================================================
 // RiskGuard MT4
@@ -412,6 +413,8 @@ bool RG_TrailingModify(int ticket,double newSL)
 
    if(!ok)
       Print("RG Trailing modify failed. Ticket=",ticket," Error=",GetLastError());
+   else
+      RG_SplitLinkNoteSL(ticket,newSL);
 
    return(ok);
 }

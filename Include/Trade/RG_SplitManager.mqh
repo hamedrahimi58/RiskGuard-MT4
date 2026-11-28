@@ -4,6 +4,7 @@
 #include <RG_Settings.mqh>
 #include <RG_Runtime.mqh>
 #include <Trade/RG_SplitCore.mqh>
+#include <Trade/RG_SlWatch.mqh>
 #include <Trade/RG_RiskFree.mqh>
 #include <Trade/RG_Trailing.mqh>
 
@@ -93,6 +94,8 @@ bool RG_SM_MoveSL(int ticket,double newSL)
       Print("RG Split: SL move failed. Ticket=",ticket," Error=",GetLastError());
       return(false);
    }
+
+   RG_SplitLinkNoteSL(ticket,newSL);
 
    return(true);
 }
@@ -184,8 +187,202 @@ double RG_SM_LevelTP(int gid,int level)
    return(0.0);
 }
 
+//====================================================
+// HAMI10zF: LINK on the CHART.
+// With LINK ON, when the SL line of ONE part of a split position is dragged
+// on the chart, the same SL price is set on every other open part of that
+// SET. Changes made by the EA itself (BE / RF / TR / split manager) are
+// recognised through RG_SplitLinkNoteSL and never mirrored.
+//====================================================
+uint g_RG_SW_LastRun=0;
+
+// Set the SL of one part to `newSL`. true = done (or already there).
+bool RG_SW_ApplySL(int ticket,double newSL)
+{
+   if(!OrderSelect(ticket,SELECT_BY_TICKET))
+      return(false);
+
+   if(OrderCloseTime()!=0)
+      return(false);
+
+   int type=OrderType();
+   string sym=OrderSymbol();
+   double point=MarketInfo(sym,MODE_POINT);
+   double bid=MarketInfo(sym,MODE_BID);
+   double ask=MarketInfo(sym,MODE_ASK);
+   double minDist=RG_SM_MinStopDistance(sym);
+   double cur=OrderStopLoss();
+
+   if(point<=0.0 || bid<=0.0 || ask<=0.0)
+      return(false);
+
+   if(MathAbs(cur-newSL)<=point/2.0)
+   {
+      RG_SW_Set(ticket,cur);
+      return(true);
+   }
+
+   bool valid=false;
+
+   if(type==OP_BUY)
+      valid=(newSL<=bid-minDist);
+   else if(type==OP_SELL)
+      valid=(newSL>=ask+minDist);
+
+   if(!valid)
+   {
+      Print("HAMI LINK: part ",ticket," not moved, SL ",DoubleToString(newSL,(int)MarketInfo(sym,MODE_DIGITS))," is too close to / beyond the price.");
+      RG_SW_Set(ticket,cur);
+      return(false);
+   }
+
+   ResetLastError();
+
+   if(!OrderModify(ticket,OrderOpenPrice(),newSL,OrderTakeProfit(),0,clrNONE))
+   {
+      Print("HAMI LINK: SL move failed. Ticket=",ticket," Error=",GetLastError());
+      RG_SW_Set(ticket,cur);
+      return(false);
+   }
+
+   RG_SW_Set(ticket,newSL);
+
+   return(true);
+}
+
+void RG_SplitLinkWatch()
+{
+   uint now=GetTickCount();
+
+   if(now-g_RG_SW_LastRun<250)
+      return;
+
+   g_RG_SW_LastRun=now;
+
+   int    wt[64];
+   int    wg[64];
+   double ws[64];
+   bool   wd[64];
+   int    n=0;
+
+   for(int i=OrdersTotal()-1;i>=0 && n<64;i--)
+   {
+      if(!OrderSelect(i,SELECT_BY_POS,MODE_TRADES))
+         continue;
+
+      if(OrderSymbol()!=Symbol())
+         continue;
+
+      if(OrderMagicNumber()!=RG_RuntimeMagicNumber())
+         continue;
+
+      int ot=OrderType();
+
+      if(ot!=OP_BUY && ot!=OP_SELL)
+         continue;
+
+      int g=0;
+      int l=0;
+
+      if(!RG_SplitParse(OrderComment(),g,l))
+         continue;
+
+      wt[n]=OrderTicket();
+      wg[n]=g;
+      ws[n]=OrderStopLoss();
+      wd[n]=false;
+      n++;
+   }
+
+   RG_SW_Prune();
+
+   bool link=RG_SplitLinkEnabled();
+   double halfPoint=Point/2.0;
+
+   for(int a=0;a<n;a++)
+   {
+      if(wd[a])
+         continue;
+
+      int gid=wg[a];
+      int mem[16];
+      int m=0;
+
+      for(int b=a;b<n && m<16;b++)
+      {
+         if(!wd[b] && wg[b]==gid)
+         {
+            mem[m]=b;
+            m++;
+            wd[b]=true;
+         }
+      }
+
+      int chg[16];
+      int chgCount=0;
+
+      for(int k=0;k<m;k++)
+      {
+         int idx=mem[k];
+         int si=RG_SW_Find(wt[idx]);
+
+         if(si<0)
+         {
+            // first sight of this ticket
+            RG_SW_Set(wt[idx],ws[idx]);
+            continue;
+         }
+
+         if(MathAbs(ws[idx]-g_RG_SW_SL[si])<=halfPoint)
+            continue;
+
+         // Stale read right after an EA modify (the terminal still shows the
+         // SL from before): not a manual move.
+         if(g_RG_SW_NoteTick[si]>0 && now-g_RG_SW_NoteTick[si]<30000 &&
+            MathAbs(ws[idx]-g_RG_SW_Prev[si])<=halfPoint)
+            continue;
+
+         if(g_RG_SW_SL[si]<=0.0 || ws[idx]<=0.0)
+         {
+            // an SL was placed or removed: never mirrored
+            RG_SW_Set(wt[idx],ws[idx]);
+            continue;
+         }
+
+         chg[chgCount]=idx;
+         chgCount++;
+      }
+
+      if(chgCount==1 && link && m>=2)
+      {
+         int src=chg[0];
+         double newSL=NormalizeDouble(ws[src],Digits);
+         int moved=0;
+
+         for(int k2=0;k2<m;k2++)
+         {
+            int dst=mem[k2];
+
+            if(dst==src)
+               continue;
+
+            if(RG_SW_ApplySL(wt[dst],newSL))
+               moved++;
+         }
+
+         Print("HAMI LINK: SL of ticket ",wt[src]," moved on the chart to ",DoubleToString(newSL,Digits),
+               " -> applied to ",moved," of ",m-1," other part(s).");
+      }
+
+      for(int c=0;c<chgCount;c++)
+         RG_SW_Set(wt[chg[c]],ws[chg[c]]);
+   }
+}
+
 void RG_ProcessSplitGroups()
 {
+   RG_SplitLinkWatch();
+
    // Throttle: the history scan is only needed about twice a second.
    uint now=GetTickCount();
 

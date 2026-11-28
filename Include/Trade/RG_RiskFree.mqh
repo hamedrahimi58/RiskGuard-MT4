@@ -2,6 +2,7 @@
 #define __RG_RISKFREE_MQH__
 
 #include <RG_Settings.mqh>
+#include <Trade/RG_SlWatch.mqh>
 
 // Runtime switch controlled only by the panel. Auto RF starts OFF.
 bool g_RG_AutoRiskFreeEnabled=false;
@@ -30,8 +31,9 @@ void RG_SetAutoRiskFreeEnabled(bool enabled)
 //
 // BE and RF are intentionally different:
 //   BE = SL at Entry.
-//   RF = SL beyond Entry far enough to cover
-//        current spread + commission.
+//   RF = SL where the position closes at ZERO after
+//        commission + swap (the spread is already in the
+//        entry price, so it is NOT added again).
 //
 // RF is never applied unless the live market price is
 // already farther from Entry than that cost distance.
@@ -88,6 +90,23 @@ double RG_RiskFreeCommissionDistance(int ticket)
    return(commission*tickSize/(tickValue*lots));
 }
 
+// Price distance equivalent to the swap booked so far (only a COST counts).
+double RG_RiskFreeSwapDistance(int ticket)
+{
+   if(ticket<=0 || !OrderSelect(ticket,SELECT_BY_TICKET))
+      return(0.0);
+
+   double lots=OrderLots();
+   double swap=OrderSwap();
+   double tickValue=MarketInfo(OrderSymbol(),MODE_TICKVALUE);
+   double tickSize=MarketInfo(OrderSymbol(),MODE_TICKSIZE);
+
+   if(lots<=0.0 || swap>=0.0 || tickValue<=0.0 || tickSize<=0.0)
+      return(0.0);
+
+   return((-swap)*tickSize/(tickValue*lots));
+}
+
 // Total RF cost distance = current spread + commission distance.
 double RG_RiskFreeCostDistance(int ticket)
 {
@@ -127,24 +146,40 @@ bool RG_RiskFreeGetTarget(int ticket,double &newSL,double &requiredDistance)
 
    double spreadDistance=(ask-bid);
    double commissionDistance=RG_RiskFreeCommissionDistance(ticket);
-   requiredDistance=spreadDistance+commissionDistance;
+   double swapDistance=RG_RiskFreeSwapDistance(ticket);
+
+   // HAMI10w: the SPREAD is already paid in the entry price (a BUY opens at Ask
+   // but its stop closes at Bid, a SELL opens at Bid and closes at Ask), so the
+   // zero-result stop is Entry +/- (commission + swap) only. The old code added
+   // the current spread once more, so an RF stop closed in profit by ~spread.
+   double zeroDistance=commissionDistance+swapDistance;
+   if(zeroDistance<0.0) zeroDistance=0.0;
+
+   // Gate: the live price must already be beyond Entry by the zero distance PLUS
+   // the spread, i.e. the stop is not right on top of the current price.
+   requiredDistance=zeroDistance+spreadDistance;
+
+   double tick=MarketInfo(sym,MODE_TICKSIZE);
+   if(tick<=0.0) tick=MarketInfo(sym,MODE_POINT);
 
    if(OrderType()==OP_BUY)
    {
-      // RF SL is above Entry by spread + commission.
-      newSL=NormalizeDouble(entry+requiredDistance,digits);
+      // Round UP to the tick so the result is never below zero.
+      double raw=entry+zeroDistance;
+      if(tick>0.0) raw=MathCeil(raw/tick-0.000001)*tick;
+      newSL=NormalizeDouble(raw,digits);
 
-      // Live Bid must be strictly beyond the full RF cost distance.
       if((bid-entry)<=requiredDistance)
          return(false);
 
       return(true);
    }
 
-   // SELL: RF SL is below Entry by spread + commission.
-   newSL=NormalizeDouble(entry-requiredDistance,digits);
+   // SELL: round DOWN to the tick.
+   double rawSell=entry-zeroDistance;
+   if(tick>0.0) rawSell=MathFloor(rawSell/tick+0.000001)*tick;
+   newSL=NormalizeDouble(rawSell,digits);
 
-   // Live Ask must be strictly beyond the full RF cost distance.
    if((entry-ask)<=requiredDistance)
       return(false);
 
@@ -221,6 +256,7 @@ bool RG_ApplyManualRiskFree(int ticket)
       return(false);
    }
 
+   RG_SplitLinkNoteSL(ticket,target);
    RG_MarkRiskFreeDone(ticket);
    return(true);
 }
@@ -245,7 +281,7 @@ bool RG_ProcessRiskFreeTicket(int ticket)
    double ask=MarketInfo(sym,MODE_ASK);
    double pip=RG_RiskFreePipSize(sym);
    double entry=OrderOpenPrice();
-   double trigger=RG_RuntimeRiskFreeTriggerPips()*pip;
+   double trigger=RG_RuntimeRiskFreeTriggerPipsFor(sym)*pip;
 
    if(bid<=0.0 || ask<=0.0 || pip<=0.0 || entry<=0.0)
       return(false);
@@ -287,6 +323,7 @@ bool RG_ProcessRiskFreeTicket(int ticket)
       return(false);
    }
 
+   RG_SplitLinkNoteSL(ticket,target);
    RG_MarkRiskFreeDone(ticket);
    return(true);
 }

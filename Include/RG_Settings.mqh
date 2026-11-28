@@ -88,6 +88,7 @@ input string RG_SECTION_KELLY =
 input double JournalKellyFraction       = 0.25; // part of full Kelly that is used (0.25 = quarter Kelly)
 input double JournalKellyMaxRiskPercent = 2.0;  // never suggest more than this % risk per trade
 input int    JournalKellyMinTrades      = 30;   // minimum closed trades for a suggestion
+input int    JournalKellyConfidenceTrades = 30; // confidence factor N/(N+this): few trades = smaller suggestion (0 = off)
 
 //====================================================
 // PYRAMID POSITION SIZING  (only in % risk mode)

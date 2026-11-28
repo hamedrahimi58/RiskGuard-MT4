@@ -555,7 +555,7 @@ void RG_RuntimeInit()
 // Live Input getters
 //====================================================
 
-int RG_RuntimeMaxOpenPositions(){ RG_RuntimeInit(); return(g_RG_MaxOpenPositions); }
+int RG_RuntimeMaxOpenPositions(){ RG_RuntimeInit(); g_RG_MaxOpenPositions=RG_RuntimeMaxOpenPositionsLive(); return(g_RG_MaxOpenPositions); }
 
 void RG_RuntimeSetMaxOpenPositions(int value)
 {
@@ -565,7 +565,85 @@ void RG_RuntimeSetMaxOpenPositions(int value)
    RG_RuntimePersistMaxOpenPositions(value);
 }
 double RG_RuntimeMaxLot(){ RG_RuntimeInit(); return(g_RG_MaxLot); }
-int RG_RuntimeRiskFreeTriggerPips(){ RG_RuntimeInit(); return(g_RG_RiskFreeTriggerPips); }
+//====================================================
+// HAMI10zM: RULES - kept per account AND per symbol (GlobalVariables), edited
+// in the TOOLS tab. The EA Inputs are only the defaults of a symbol that has
+// no value of its own yet.
+//   RFPIPS = auto Risk-Free trigger (pips)
+//   A1 / A2 = SL action when the TP1 / TP2 order reaches its TP
+//   T1 / T2 = arm Trailing on the remaining orders at TP1 / TP2
+//====================================================
+string RG_RuntimeRuleKeyFor(string name,string sym)
+{
+   string base="RG_RULE_"+name+"_"+IntegerToString(AccountNumber())+"_";
+   int room=63-StringLen(base);
+
+   if(room<1) room=1;
+
+   if(StringLen(sym)>room)
+      sym=StringSubstr(sym,0,room);
+
+   return(base+sym);
+}
+
+double RG_RuntimeRuleGetFor(string name,string sym,double def)
+{
+   string k=RG_RuntimeRuleKeyFor(name,sym);
+
+   if(GlobalVariableCheck(k))
+      return(GlobalVariableGet(k));
+
+   return(def);
+}
+
+double RG_RuntimeRuleGet(string name,double def)
+{
+   return(RG_RuntimeRuleGetFor(name,Symbol(),def));
+}
+
+void RG_RuntimeRuleSet(string name,double v)
+{
+   GlobalVariableSet(RG_RuntimeRuleKeyFor(name,Symbol()),v);
+}
+
+int RG_RuntimeRiskFreeTriggerPipsFor(string sym)
+{
+   RG_RuntimeInit();
+
+   int v=(int)MathRound(RG_RuntimeRuleGetFor("RFPIPS",sym,(double)g_RG_RiskFreeTriggerPips));
+
+   if(v<1) v=1;
+
+   return(v);
+}
+
+// HAMI10zN: Max Open Positions is ONE account-wide value. The limit is read from
+// the shared account value at every check (not from this chart's own Input), so
+// a change made in the Inputs of ANY chart applies to ALL charts at once.
+int RG_RuntimeMaxOpenPositionsLive()
+{
+   string k=RG_RuntimeAccountKey("MAX_OPEN_POSITIONS");
+
+   if(GlobalVariableCheck(k))
+   {
+      int v=(int)MathRound(GlobalVariableGet(k));
+
+      if(v>=1)
+         return(v);
+   }
+
+   return(MaxOpenPositions);
+}
+
+int RG_RuntimeRiskFreeTriggerPips(){ return(RG_RuntimeRiskFreeTriggerPipsFor(Symbol())); }
+
+void RG_RuntimeSetRiskFreeTriggerPips(int v)
+{
+   if(v<1) v=1;
+   if(v>100000) v=100000;
+
+   RG_RuntimeRuleSet("RFPIPS",(double)v);
+}
 bool RG_RuntimeUseStopLoss(){ RG_RuntimeInit(); return(g_RG_UseStopLoss); }
 bool RG_RuntimeUseTakeProfit(){ RG_RuntimeInit(); return(g_RG_UseTakeProfit); }
 int RG_RuntimeATRPeriod(){ RG_RuntimeInit(); return(g_RG_ATRPeriod); }
@@ -785,20 +863,99 @@ int RG_RuntimeDefaultTPClose(int n)
    return(v);
 }
 
+// HAMI10zM: per symbol (RULES card); the Inputs are the fallback.
 int RG_RuntimeDefaultTPAction(int n)
 {
-   if(n==1) return((int)TP1_SLAction);
-   if(n==2) return((int)TP2_SLAction);
-   if(n==3) return((int)TP3_SLAction);
-   return((int)RG_TPSL_NONE);
+   int def=(int)RG_TPSL_NONE;
+
+   if(n==1) def=(int)TP1_SLAction;
+   else if(n==2) def=(int)TP2_SLAction;
+   else if(n==3) def=(int)TP3_SLAction;
+   else return(def);
+
+   int v=(int)MathRound(RG_RuntimeRuleGet("A"+IntegerToString(n),(double)def));
+
+   if(v<0 || v>3) v=def;
+
+   return(v);
 }
 
 bool RG_RuntimeDefaultTPTrail(int n)
 {
-   if(n==1) return(TP1_ArmTrailing);
-   if(n==2) return(TP2_ArmTrailing);
-   if(n==3) return(TP3_ArmTrailing);
-   return(false);
+   bool def=false;
+
+   if(n==1) def=TP1_ArmTrailing;
+   else if(n==2) def=TP2_ArmTrailing;
+   else if(n==3) def=TP3_ArmTrailing;
+   else return(false);
+
+   return(RG_RuntimeRuleGet("T"+IntegerToString(n),(def ? 1.0 : 0.0))>0.5);
+}
+
+void RG_RuntimeSetTPAction(int n,int action)
+{
+   if(n<1 || n>3) return;
+   if(action<0 || action>3) action=0;
+
+   RG_RuntimeRuleSet("A"+IntegerToString(n),(double)action);
+}
+
+void RG_RuntimeSetTPTrail(int n,bool value)
+{
+   if(n<1 || n>3) return;
+
+   RG_RuntimeRuleSet("T"+IntegerToString(n),(value ? 1.0 : 0.0));
+}
+
+// Profiles (TP1 / TP2 behaviour of this symbol; the Risk-Free distance is
+// symbol specific and is NOT part of a profile):
+//   1 SAFE      TP1 -> SL to Risk-Free, TP2 -> SL to TP1
+//   2 BALANCED  TP1 -> SL to Break-Even, TP2 -> SL to TP1
+//   3 RUNNER    like BALANCED + Trailing armed when TP2 is hit
+void RG_RuntimeProfileValues(int p,int &a1,int &a2,bool &t1,bool &t2)
+{
+   a1=(int)RG_TPSL_BE;
+   a2=(int)RG_TPSL_PREV;
+   t1=false;
+   t2=false;
+
+   if(p==1) a1=(int)RG_TPSL_RF;
+   if(p==3) t2=true;
+}
+
+void RG_RuntimeApplyRuleProfile(int p)
+{
+   if(p<1 || p>3) return;
+
+   int a1,a2;
+   bool t1,t2;
+
+   RG_RuntimeProfileValues(p,a1,a2,t1,t2);
+
+   RG_RuntimeSetTPAction(1,a1);
+   RG_RuntimeSetTPAction(2,a2);
+   RG_RuntimeSetTPTrail(1,t1);
+   RG_RuntimeSetTPTrail(2,t2);
+}
+
+// 1..3 = the profile the current rules equal, 0 = custom.
+int RG_RuntimeRuleProfile()
+{
+   for(int p=1;p<=3;p++)
+   {
+      int a1,a2;
+      bool t1,t2;
+
+      RG_RuntimeProfileValues(p,a1,a2,t1,t2);
+
+      if(RG_RuntimeDefaultTPAction(1)==a1 &&
+         RG_RuntimeDefaultTPAction(2)==a2 &&
+         RG_RuntimeDefaultTPTrail(1)==t1 &&
+         RG_RuntimeDefaultTPTrail(2)==t2)
+         return(p);
+   }
+
+   return(0);
 }
 
 // Load per-level management defaults from the EA Inputs.

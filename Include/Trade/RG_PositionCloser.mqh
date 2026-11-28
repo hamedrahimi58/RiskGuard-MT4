@@ -3,6 +3,7 @@
 
 #include <RG_Settings.mqh>
 #include <Core/RG_Defines.mqh>
+#include <Trade/RG_SplitCore.mqh>
 
 //====================================================
 // Position Closer
@@ -71,8 +72,72 @@ bool RG_ClosePosition(int ticket)
 // anything that is not pending, so a live position can never be touched.
 //----------------------------------------------------
 
+// Result of the last RG_CancelPendingOrder() call (for the status line).
+int g_RG_LastCancelTotal=0;
+int g_RG_LastCancelDone=0;
+
+bool RG_IsPendingOrderType(int type)
+{
+   return(type==OP_BUYLIMIT  ||
+          type==OP_SELLLIMIT ||
+          type==OP_BUYSTOP   ||
+          type==OP_SELLSTOP);
+}
+
+// Deletes ONE pending order. Transient trade-server errors (busy trade context,
+// too frequent requests, ...) are retried a few times.
+bool RG_DeletePendingTicket(int ticket)
+{
+   for(int attempt=0;attempt<3;attempt++)
+   {
+      if(!OrderSelect(ticket,SELECT_BY_TICKET))
+         return(false);
+
+      // Already deleted / expired: nothing left to cancel.
+      if(OrderCloseTime()>0)
+         return(true);
+
+      // It has been triggered meanwhile: it is a live position now.
+      if(!RG_IsPendingOrderType(OrderType()))
+         return(false);
+
+      ResetLastError();
+
+      if(OrderDelete(ticket,clrNONE))
+         return(true);
+
+      int err=GetLastError();
+
+      Print(
+         "CancelPending Error : ",
+         err,
+         " Ticket = ",
+         ticket,
+         " attempt ",
+         attempt+1);
+
+      bool transient=
+         (err==4   || err==8   || err==128 || err==136 ||
+          err==137 || err==138 || err==141 || err==146);
+
+      if(!transient)
+         break;
+
+      Sleep(400);
+      RefreshRates();
+   }
+
+   return(false);
+}
+
+// Cancels the clicked pending order. A split SET (one pending order per TP)
+// is ONE trade for the user, so all pending parts of the same group are
+// cancelled together. Returns true when every part was cancelled.
 bool RG_CancelPendingOrder(int ticket)
 {
+   g_RG_LastCancelTotal=0;
+   g_RG_LastCancelDone=0;
+
    if(ticket <= 0)
       return(false);
 
@@ -85,32 +150,62 @@ bool RG_CancelPendingOrder(int ticket)
       return(false);
    }
 
-   int type = OrderType();
-
-   if(type!=OP_BUYLIMIT  &&
-      type!=OP_SELLLIMIT &&
-      type!=OP_BUYSTOP   &&
-      type!=OP_SELLSTOP)
+   if(!RG_IsPendingOrderType(OrderType()))
       return(false);
 
-   ResetLastError();
+   string sym=OrderSymbol();
+   int magic=OrderMagicNumber();
+   int gid=0;
+   int lvl=0;
+   bool grouped=RG_SplitParse(OrderComment(),gid,lvl);
 
-   if(!OrderDelete(ticket,clrNONE))
+   // Collect first, delete afterwards (deleting shifts the order list).
+   int members[];
+   int n=0;
+   ArrayResize(members,1);
+   members[0]=ticket;
+   n=1;
+
+   if(grouped)
    {
-      Print(
-         "CancelPending Error : ",
-         GetLastError(),
-         " Ticket = ",
-         ticket);
+      for(int i=OrdersTotal()-1;i>=0;i--)
+      {
+         if(!OrderSelect(i,SELECT_BY_POS,MODE_TRADES))
+            continue;
 
-      return(false);
+         if(OrderTicket()==ticket)
+            continue;
+
+         if(!RG_IsPendingOrderType(OrderType()))
+            continue;
+
+         if(OrderSymbol()!=sym || OrderMagicNumber()!=magic)
+            continue;
+
+         int g2=0;
+         int l2=0;
+
+         if(!RG_SplitParse(OrderComment(),g2,l2) || g2!=gid)
+            continue;
+
+         ArrayResize(members,n+1);
+         members[n]=OrderTicket();
+         n++;
+      }
    }
 
-   Print(
-      "Pending order cancelled. Ticket : ",
-      ticket);
+   g_RG_LastCancelTotal=n;
 
-   return(true);
+   for(int k=0;k<n;k++)
+   {
+      if(RG_DeletePendingTicket(members[k]))
+      {
+         g_RG_LastCancelDone++;
+         Print("Pending order cancelled. Ticket : ",members[k]);
+      }
+   }
+
+   return(g_RG_LastCancelDone==g_RG_LastCancelTotal);
 }
 
 
